@@ -1,0 +1,14 @@
+cd <你的higress目录>/plugins/wasm-go/mcp-servers
+
+git clone https://github.com/higress-group/wasm-go.git
+cd wasm-go
+
+git checkout 84ef43c39dc960c058d8bb44ef88d7e057d4258f
+
+git apply --check "/补丁所在目录/Higress-v2.1.11-MCP访问日志补丁.txt"
+
+git apply "/补丁所在目录/Higress-v2.1.11-MCP访问日志补丁.txt"
+
+cd ../all-in-one
+
+go mod edit -replace=github.com/higress-group/wasm-go=../wasm-go
