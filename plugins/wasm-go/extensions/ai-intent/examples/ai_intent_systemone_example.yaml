@@ -1,0 +1,54 @@
+apiVersion: extensions.higress.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: ai-intent-systemone
+  namespace: higress-system
+spec:
+  # 插件镜像地址（请替换为实际构建产物）
+  url: oci://higress-registry.cn-hangzhou.cr.aliyuncs.com/plugins/ai-intent:2.0.1
+  # 执行阶段：AUTHN（最早阶段，确保意图识别在路由最终确定前完成）
+  phase: AUTHN
+  # 执行优先级：1000（保证在 ai-proxy 等其他插件之前执行）
+  priority: 1000
+  # 插件名称，与 main.go 中 wrapper.SetCtx 的第一个参数一致
+  plugin_name: ai-intent
+  # 失败策略：FAIL_OPEN 表示插件异常时放行请求
+  fail_strategy: FAIL_OPEN
+  defaultConfig:
+    # ========== 场景配置（必填）==========
+    scene:
+      # 预设场景类别，以 | 分割
+      category: "金融|电商|法律|Higress"
+      # 每个类别的语义描述（可选，systemone 协议下生效，提升分类准确度）
+      criteria:
+        金融: "股票、基金、银行业务相关的问题"
+        电商: "订单、物流、退换货相关的问题"
+        法律: "法律法规、合同纠纷相关的问题"
+        Higress: "Higress 网关、云原生 API 网关相关的问题"
+
+    # ========== 大模型配置（必填）==========
+    llm:
+      # 意图识别协议：systemone（TypeSafe System One 协议）
+      # 不配置时默认 openai（OpenAI 兼容协议）
+      protocol: "systemone"
+      # Higress 中大模型服务的 FQDN（需提前创建指向大模型的固定地址服务）
+      proxyServiceName: "intent-service.static"
+      # SystemOne 服务请求完整 URL
+      proxyUrl: "http://127.0.0.1:80/v1/systemone"
+      # SystemOne 服务域名（可选，默认从 proxyUrl 解析）
+      proxyDomain: "127.0.0.1"
+      # SystemOne 服务端口（可选，默认从 proxyUrl 解析）
+      proxyPort: 80
+      # 模型名称（systemone 协议默认 jev-latest）
+      proxyModel: "jev-latest"
+      # SystemOne API Key（使用外部 SystemOne 服务时需配置）
+      proxyApiKey: "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
+      # 调用超时时间，单位 ms（可选，默认 10000）
+      proxyTimeout: 10000
+
+    # ========== key 提取配置（可选）==========
+    keyFrom:
+      # 从请求 Body 中基于 GJSON PATH 提取用户问题（默认 messages.@reverse.0.content）
+      requestBody: "messages.@reverse.0.content"
+      # 从响应 Body 中基于 GJSON PATH 提取 LLM 返回内容（默认 choices.0.message.content）
+      responseBody: "choices.0.message.content"
