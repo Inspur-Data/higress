@@ -4,7 +4,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -20,9 +19,12 @@ import (
 )
 
 const (
-	DefaultPrompt        = "你是一个智能类别识别助手，负责根据用户提出的问题和预设的类别，确定问题属于哪个预设的类别，并给出相应的类别。用户提出的问题为:'%s',预设的类别为'%s'，直接返回一种具体类别，如果没有找到就返回'NotFound'。"
-	defaultTimeout       = 10 * 1000           // ms
-	IntentCategoryHeader = "X-Intent-Category" // 标识意图类别的请求头，可用于后续路由转发
+	// DefaultOpenAIPrompt openai 协议下的默认 prompt 模板
+	DefaultOpenAIPrompt = "你是一个智能类别识别助手，负责根据用户提出的问题和预设的类别，确定问题属于哪个预设的类别，并给出相应的类别。用户提出的问题为:'%s',预设的类别为'%s'，直接返回一种具体类别，如果没有找到就返回'NotFound'。"
+	defaultTimeout      = 10 * 1000 // ms
+
+	// IntentCategoryHeader 标识意图类别的请求头，可用于后续路由转发
+	IntentCategoryHeader = "X-Intent-Category"
 )
 
 func main() {}
@@ -63,6 +65,10 @@ type SceneInfo struct {
 	Prompt   string `require:"false" yaml:"prompt" json:"prompt"`
 	//解析category后的数组
 	CategoryArr []string `yaml:"-" json:"-"`
+	// Instructions systemone 协议下 choice 问题的 instructions，描述分类任务
+	Instructions string `require:"false" yaml:"instructions" json:"instructions"`
+	// Criteria systemone 协议下每个类别的语义描述，key 为类别名
+	Criteria map[string]string `require:"false" yaml:"criteria" json:"criteria"`
 }
 
 type LLMInfo struct {
@@ -80,9 +86,11 @@ type LLMInfo struct {
 	// @Description zh-CN 大模型服务的API_KEY
 	ProxyApiKey string             `require:"false" yaml:"proxyApiKey" json:"proxyApiKey"`
 	ProxyClient wrapper.HttpClient `yaml:"-" json:"-"`
-	// @Title zh-CN 大模型接口路径
-	// @Description zh-CN 大模型接口路径
+	// ProxyPath 从 proxyUrl 解析出的接口路径
 	ProxyPath string `yaml:"-" json:"-"`
+	// @Title zh-CN 大模型服务协议
+	// @Description zh-CN 大模型服务协议：openai（默认，OpenAI 兼容协议）| systemone（TypeSafe System One 协议）
+	Protocol string `require:"false" yaml:"protocol" json:"protocol"`
 }
 
 type PluginConfig struct {
@@ -95,6 +103,9 @@ type PluginConfig struct {
 	// @Title zh-CN  key 的来源
 	// @Description zh-CN 使用的 key 的提取方式
 	KeyFrom KVExtractor `required:"true" yaml:"keyFrom" json:"keyFrom"`
+	// @Title zh-CN 意图识别协议适配器
+	// @Description zh-CN 根据 llm.protocol 在配置解析时初始化
+	Adapter LLMAdapter `yaml:"-" json:"-"`
 }
 
 type KVExtractor struct {
@@ -118,9 +129,22 @@ func parseConfig(json gjson.Result, c *PluginConfig, log log.Log) error {
 	}
 	c.SceneInfo.Prompt = json.Get("scene.prompt").String()
 	if c.SceneInfo.Prompt == "" {
-		c.SceneInfo.Prompt = DefaultPrompt
+		c.SceneInfo.Prompt = DefaultOpenAIPrompt
 	}
 	log.Infof("SceneInfo.Prompt:%s", c.SceneInfo.Prompt)
+	// scene.instructions（systemone 协议下 choice 问题的 instructions，描述分类任务）
+	c.SceneInfo.Instructions = json.Get("scene.instructions").String()
+	if c.SceneInfo.Instructions == "" {
+		c.SceneInfo.Instructions = DefaultSystemOneInstructions
+	}
+	log.Infof("SceneInfo.Instructions:%s", c.SceneInfo.Instructions)
+	// scene.criteria（systemone 协议下每个类别的语义描述，key 为类别名）
+	c.SceneInfo.Criteria = map[string]string{}
+	json.Get("scene.criteria").ForEach(func(key, value gjson.Result) bool {
+		c.SceneInfo.Criteria[key.String()] = value.String()
+		return true
+	})
+	log.Infof("SceneInfo.Criteria:%v", c.SceneInfo.Criteria)
 	// init llmProxy
 	log.Debug("Start to init proxyService's http client.")
 	c.LLMInfo.ProxyServiceName = json.Get("llm.proxyServiceName").String()
@@ -174,10 +198,29 @@ func parseConfig(json gjson.Result, c *PluginConfig, log log.Log) error {
 		Port: c.LLMInfo.ProxyPort,
 		Host: c.LLMInfo.ProxyDomain,
 	})
+	// llm.protocol：意图识别所调用模型服务的协议，默认 openai
+	c.LLMInfo.Protocol = json.Get("llm.protocol").String()
+	if c.LLMInfo.Protocol == "" {
+		c.LLMInfo.Protocol = ProtocolOpenAI
+	}
+	switch c.LLMInfo.Protocol {
+	case ProtocolOpenAI:
+		c.Adapter = &OpenAIAdapter{}
+	case ProtocolSystemOne:
+		c.Adapter = &SystemOneAdapter{}
+	default:
+		return fmt.Errorf("unsupported llm.protocol: %q (supported: %s, %s)",
+			c.LLMInfo.Protocol, ProtocolOpenAI, ProtocolSystemOne)
+	}
+	log.Infof("LLMInfo.Protocol: %s", c.LLMInfo.Protocol)
 	c.LLMInfo.ProxyModel = json.Get("llm.proxyModel").String()
 	log.Infof("c.LLMInfo.ProxyModel:%s", c.LLMInfo.ProxyModel)
 	if c.LLMInfo.ProxyModel == "" {
-		c.LLMInfo.ProxyModel = "qwen-long"
+		if c.LLMInfo.Protocol == ProtocolSystemOne {
+			c.LLMInfo.ProxyModel = "jev-latest"
+		} else {
+			c.LLMInfo.ProxyModel = "qwen-long"
+		}
 	}
 	c.LLMInfo.ProxyTimeout = uint32(json.Get("llm.proxyTimeout").Uint())
 	log.Infof("c.LLMInfo.ProxyTimeout:%s", c.LLMInfo.ProxyTimeout)
@@ -198,6 +241,44 @@ func parseConfig(json gjson.Result, c *PluginConfig, log log.Log) error {
 	return nil
 }
 
+// matchCategory 将识别结果与预设类别匹配，返回命中的预设类别（未命中返回空串）
+func matchCategory(c *PluginConfig, category string) string {
+	for i := range c.SceneInfo.CategoryArr {
+		//防止空格、空字符串
+		if strings.TrimSpace(c.SceneInfo.CategoryArr[i]) == "" {
+			continue
+		}
+		//2种判定条件，1.返回的category与该预设的场景完全一致 2.返回的category包含该预设的场景
+		if c.SceneInfo.CategoryArr[i] == category || strings.Contains(category, c.SceneInfo.CategoryArr[i]) {
+			return c.SceneInfo.CategoryArr[i]
+		}
+	}
+	return ""
+}
+
+// setIntent 将识别到的意图类别写入 Property 和请求头，并清除路由缓存以触发重新路由
+func setIntent(category string, confidence float64, log log.Log) {
+	log.Infof("[ai-intent] category matched: %s, setting Property and Header", category)
+	// 把意图类型加入到Property中
+	proErr := proxywasm.SetProperty([]string{"intent_category"}, []byte(category))
+	if proErr != nil {
+		log.Errorf("[ai-intent] SetProperty error: %s", proErr.Error())
+	}
+	// 同时添加请求头，便于后续根据意图进行路由转发
+	headerErr := proxywasm.AddHttpRequestHeader(IntentCategoryHeader, category)
+	if headerErr != nil {
+		log.Errorf("[ai-intent] AddHttpRequestHeader error: %s", headerErr.Error())
+	}
+	log.Infof("[ai-intent] header %s set to: %s", IntentCategoryHeader, category)
+	// 置信度（systemone 协议提供，openai 协议为 0）
+	confErr := proxywasm.SetProperty([]string{"intent_category_confidence"}, []byte(strconv.FormatFloat(confidence, 'f', -1, 64)))
+	if confErr != nil {
+		log.Errorf("[ai-intent] SetProperty confidence error: %s", confErr.Error())
+	}
+	// 显式开启路由缓存清除，确保 Envoy 在 ResumeHttpRequest 时基于新请求头重新匹配路由
+	_ = proxywasm.SetProperty([]string{"clear_route_cache"}, []byte("on"))
+}
+
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig, log log.Log) types.Action {
 	// 不调用 ctx.DisableReroute()，允许 Envoy 在请求头被修改后重新计算路由
 	// 这样后续添加的 X-Intent-Category 请求头才能触发 HTTPRoute 重新匹配
@@ -208,80 +289,66 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig, log log.
 
 func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte, log log.Log) types.Action {
 	log.Debug("start onHttpRequestBody function.")
+	// 1. 从请求 Body 中提取用户问题
 	bodyJson := gjson.ParseBytes(body)
 	TempKey := strings.Trim(bodyJson.Get(config.KeyFrom.RequestBody).Raw, `"`)
 	//原始问题
 	originalQuestion, _ := zhToUnicode([]byte(TempKey))
 	log.Infof("[onHttpRequestBody] originalQuestion is:  %s", string(originalQuestion))
-	//prompt拼接,替换问题和预设的场景类别，参数占位替换
-	promptStr := fmt.Sprintf(config.SceneInfo.Prompt, string(originalQuestion), config.SceneInfo.Category)
-	log.Infof("[onHttpRequestBody] after prompt is:  %s", promptStr)
-	proxyUrl, proxyRequestBody, proxyRequestHeader := generateProxyRequest(&config, []string{string(promptStr)}, log)
+
+	// 2. 由协议适配器构造请求体
+	proxyRequestBody, reqErr := config.Adapter.BuildRequest(&config, string(originalQuestion))
+	if reqErr != nil {
+		log.Errorf("[ai-intent] build request error: %s", reqErr.Error())
+		_ = proxywasm.ResumeHttpRequest()
+		return types.ActionPause
+	}
+	proxyRequestHeader := [][2]string{
+		{"Content-Type", "application/json"},
+		{"Authorization", "Bearer " + config.LLMInfo.ProxyApiKey},
+	}
+	proxyUrl := config.LLMInfo.ProxyPath
 	log.Infof("[onHttpRequestBody] proxyUrl is:  %s", proxyUrl)
 	log.Infof("[onHttpRequestBody] proxyRequestBody is:  %s", string(proxyRequestBody))
 	log.Infof("[onHttpRequestBody] ProxyClient cluster name:  %s", config.LLMInfo.ProxyClient.ClusterName())
-	//调用大模型 获取意向类型
+
+	// 3. 调用模型服务，获取意图类型
 	llmProxyErr := config.LLMInfo.ProxyClient.Post(
 		proxyUrl,
 		proxyRequestHeader,
 		proxyRequestBody,
 		func(statusCode int, responseHeaders http.Header, responseBody []byte) {
 			log.Debug("Start llm.llmProxyClient func")
-			log.Infof("llm.llmProxyClient statusCode is:%s", statusCode)
-			log.Infof("llm.llmProxyClient intent responseBody is: %s", string(responseBody))
-			if statusCode == 200 {
-				proxyResponseBody, respErr := proxyResponseHandler(responseBody, log)
-				if respErr != nil {
-					log.Errorf("[ai-intent] response body parse error: %s, raw: %s", respErr.Error(), string(responseBody))
+			log.Infof("[ai-intent] llm proxy statusCode: %d", statusCode)
+			log.Infof("[ai-intent] llm proxy responseBody: %s", string(responseBody))
+			if statusCode == http.StatusOK {
+				// 4. 由协议适配器解析响应
+				result, pErr := config.Adapter.ParseResponse(&config, responseBody)
+				if pErr != nil {
+					log.Errorf("[ai-intent] parse LLM response error: %s, raw: %s", pErr.Error(), string(responseBody))
+					_ = proxywasm.ResumeHttpRequest()
+					return
 				}
-				//大模型返回的识别到的意图类型
-				if nil != proxyResponseBody && nil != proxyResponseBody.Choices && len(proxyResponseBody.Choices) > 0 {
-					category := proxyResponseBody.Choices[0].Message.Content
-					log.Infof("[ai-intent] LLM response category: %s", category)
-					//验证返回结果是否为 定义的枚举值结果集合，判断返回结果是否在预设的类型中。
-					matched := false
-					for i := range config.SceneInfo.CategoryArr {
-						//防止空格、空字符串
-						if strings.TrimSpace(config.SceneInfo.CategoryArr[i]) == "" {
-							continue
-						}
-						//2种判定条件，1.返回的category与该预设的场景完全一致 2.返回的category包含该预设的场景
-						if config.SceneInfo.CategoryArr[i] == category || strings.Contains(category, config.SceneInfo.CategoryArr[i]) {
-							// 把意图类型加入到Property中
-							log.Infof("[ai-intent] category matched: %s, setting Property and Header", config.SceneInfo.CategoryArr[i])
-							proErr := proxywasm.SetProperty([]string{"intent_category"}, []byte(config.SceneInfo.CategoryArr[i]))
-							if proErr != nil {
-								log.Errorf("[ai-intent] SetProperty error: %s", proErr.Error())
-							}
-							// 同时添加请求头，便于后续根据意图进行路由转发
-							headerErr := proxywasm.AddHttpRequestHeader(IntentCategoryHeader, config.SceneInfo.CategoryArr[i])
-							if headerErr != nil {
-								log.Errorf("[ai-intent] AddHttpRequestHeader error: %s", headerErr.Error())
-							}
-							log.Infof("[ai-intent] header %s set to: %s", IntentCategoryHeader, config.SceneInfo.CategoryArr[i])
-							// 显式开启路由缓存清除，确保 Envoy 在 ResumeHttpRequest 时基于新请求头重新匹配路由
-							_ = proxywasm.SetProperty([]string{"clear_route_cache"}, []byte("on"))
-							matched = true
-							break
-						}
-					}
-					if !matched {
-						log.Warnf("[ai-intent] no category matched! LLM returned: '%s', preset categories: %v", category, config.SceneInfo.CategoryArr)
-					}
-				} else {
-					log.Warnf("[ai-intent] LLM response has no choices, raw: %s", string(responseBody))
+				log.Infof("[ai-intent] LLM response category: %s, confidence: %.4f", result.Category, result.Confidence)
+				// 5. 与预设类别匹配，命中则写入 Property/请求头并触发重新路由
+				matched := matchCategory(&config, result.Category)
+				if matched == "" {
+					log.Warnf("[ai-intent] no category matched! LLM returned: '%s', preset categories: %v",
+						result.Category, config.SceneInfo.CategoryArr)
+					_ = proxywasm.ResumeHttpRequest()
+					return
 				}
+				setIntent(matched, result.Confidence, log)
 			} else {
 				log.Errorf("[ai-intent] LLM proxy returned non-200 status: %d, body: %s", statusCode, string(responseBody))
 			}
 			_ = proxywasm.ResumeHttpRequest()
-			return
 		}, config.LLMInfo.ProxyTimeout)
 	if llmProxyErr != nil {
 		log.Errorf("llmProxy intent error: %s", llmProxyErr.Error())
 		_ = proxywasm.ResumeHttpRequest()
 	}
-	log.Debug("end onHttpRequestHeaders function.")
+	log.Debug("end onHttpRequestBody function.")
 	return types.ActionPause
 }
 
@@ -306,78 +373,10 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config PluginConfig, body []byt
 	return types.ActionContinue
 }
 
-type ProxyRequest struct {
-	Model    string                `json:"model"`
-	Messages []ProxyRequestMessage `json:"messages"`
-}
-
-type ProxyRequestMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-func generateProxyRequest(c *PluginConfig, texts []string, log log.Log) (string, []byte, [][2]string) {
-	url := c.LLMInfo.ProxyPath
-	var userMessage ProxyRequestMessage
-	userMessage.Role = "user"
-	userMessage.Content = texts[0]
-	var messages []ProxyRequestMessage
-	messages = append(messages, userMessage)
-	data := ProxyRequest{
-		Model:    c.LLMInfo.ProxyModel,
-		Messages: messages,
-	}
-	requestBody, err := json.Marshal(data)
-	if err != nil {
-		log.Errorf("[generateProxyRequest] Marshal json error:%s, data:%s.", err, data)
-		return "", nil, nil
-	}
-
-	headers := [][2]string{
-		{"Content-Type", "application/json"},
-		{"Authorization", "Bearer " + c.LLMInfo.ProxyApiKey},
-	}
-	return url, requestBody, headers
-}
-
 func zhToUnicode(raw []byte) ([]byte, error) {
 	str, err := strconv.Unquote(strings.Replace(strconv.Quote(string(raw)), `\\u`, `\u`, -1))
 	if err != nil {
 		return nil, err
 	}
 	return []byte(str), nil
-}
-
-type ProxyResponse struct {
-	Status  int                          `json:"code"`
-	Id      string                       `json:"id"`
-	Choices []ProxyResponseOutputChoices `json:"choices"`
-}
-
-type ProxyResponseOutputChoices struct {
-	FinishReason string                            `json:"finish_reason"`
-	Message      ProxyResponseOutputChoicesMessage `json:"message"`
-}
-
-type ProxyResponseOutputChoicesMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-func proxyResponseHandler(responseBody []byte, log log.Log) (*ProxyResponse, error) {
-	var response ProxyResponse
-	err := json.Unmarshal(responseBody, &response)
-	if err != nil {
-		log.Errorf("[proxyResponseHandler]Unmarshal json error:%s", err)
-		return nil, err
-	}
-	return &response, nil
-}
-
-func getProxyResponseByExtractor(c *PluginConfig, responseBody []byte, log log.Log) string {
-	bodyJson := gjson.ParseBytes(responseBody)
-	responseContent := strings.Trim(bodyJson.Get(c.KeyFrom.ResponseBody).Raw, `"`)
-	// llm返回的结果
-	originalAnswer, _ := zhToUnicode([]byte(responseContent))
-	return string(originalAnswer)
 }

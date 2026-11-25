@@ -1,0 +1,43 @@
+apiVersion: extensions.higress.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: ai-intent
+  namespace: higress-system
+spec:
+  # Wasm 插件镜像地址，请根据实际环境替换
+  url: oci://higress-registry.cn-hangzhou.cr.aliyuncs.com/plugins/ai-intent:0.1.0
+  pluginName: ai-intent
+  # 插件执行阶段，AUTHN 与代码 @Phase AUTHN 一致，且优先级高于 ai-proxy 等后续使用意图的插件
+  phase: AUTHN
+  priority: 1000
+  defaultConfig:
+    # ========== 场景配置（必填）==========
+    scene:
+      # 预设场景类别，以 | 分割
+      category: "金融|电商|法律|Higress"
+      # prompt 模板，%s 占位符依次替换为 用户问题、预设类别（不配置则使用内置默认模板）
+      # prompt: "你是一个智能类别识别助手，负责根据用户提出的问题和预设的类别，确定问题属于哪个预设的类别，并给出相应的类别。用户提出的问题为:'%s',预设的类别为'%s'，直接返回一种具体类别，如果没有找到就返回'NotFound'。"
+
+    # ========== 大模型配置（必填，OpenAI 兼容协议）==========
+    llm:
+      # Higress 服务 FQDN（通常指向网关自身的 /intent 大模型路由），如 intent-service.static
+      proxyServiceName: "intent-service.static"
+      # 大模型接口请求地址全路径
+      proxyUrl: "http://127.0.0.1:80/intent/compatible-mode/v1/chat/completions"
+      # 大模型服务域名（可选，缺省从 proxyUrl 解析）
+      proxyDomain: "127.0.0.1"
+      # 大模型服务端口（可选，缺省从 proxyUrl 解析，http 默认 80，https 默认 443）
+      proxyPort: 80
+      # 大模型名称（可选，默认 qwen-long）
+      proxyModel: "qwen-long"
+      # 调用大模型的 API_KEY（使用外部大模型服务时必填）
+      proxyApiKey: "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
+      # 调用大模型超时时间，单位 ms（可选，默认 10000）
+      proxyTimeout: 10000
+
+    # ========== key 提取配置（可选）==========
+    keyFrom:
+      # 从请求 Body 中基于 GJSON PATH 提取用户问题（默认 messages.@reverse.0.content）
+      requestBody: "messages.@reverse.0.content"
+      # 从响应 Body 中提取 LLM 返回内容（默认 choices.0.message.content）
+      # responseBody: "choices.0.message.content"

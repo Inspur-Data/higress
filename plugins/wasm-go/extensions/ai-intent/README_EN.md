@@ -23,10 +23,11 @@ Plugin execution priority: `700`
 | `scene.prompt`         | string          | Optional     | You are a smart category recognition assistant responsible for determining which preset category a user’s question belongs to based on the question posed by the user and the preset categories, and returning the corresponding category. The user's question is: %s, the preset categories are %s, directly return a specific category; if not found, return 'NotFound'.     | llm request prompt template |
 | `llm.proxyServiceName`         | string          | Required     | -             | Newly created Higress service pointing to the large model (use the FQDN value from Higress) |
 | `llm.proxyUrl`         | string          | Required     | -             | The full path to the large model route request address, which can be the gateway’s own address or the address of another large model (OpenAI protocol), for example: http://127.0.0.1:80/intent/compatible-mode/v1/chat/completions |
+| `llm.protocol`         | string          | Optional     | `openai`      | Protocol of the model service used for intent recognition: `openai` (OpenAI-compatible protocol) or `systemone` (TypeSafe System One protocol) |
 | `llm.proxyDomain`         | string          | Optional     |   Retrieved from proxyUrl      | Domain of the large model service |
 | `llm.proxyPort`         | string          | Optional     | Retrieved from proxyUrl     | Port number of the large model service |
 | `llm.proxyApiKey`         | string          | Optional     | -             | API_KEY corresponding to the external large model service when using it |
-| `llm.proxyModel`         | string          | Optional     | qwen-long      | Type of the large model |
+| `llm.proxyModel`         | string          | Optional     | `qwen-long` for `openai` protocol, `jev-latest` for `systemone` protocol      | Type of the large model |
 | `llm.proxyTimeout`         | number          | Optional     | 10000         | Timeout for calling the large model, unit ms, default: 10000ms |
 
 ## Configuration Example
