@@ -110,8 +110,12 @@ const (
 	RuleAppend  = "append"
 
 	// Built-in attributes
-	BuiltinQuestionKey        = "question"
-	BuiltinAnswerKey          = "answer"
+	BuiltinQuestionKey = "question"
+	BuiltinAnswerKey   = "answer"
+	// 独立 access log 字段别名。配置这两个 key 时，question/answer 不再写入 ai_log，
+	// 但其余内置属性仍按默认配置写入 ai_log。
+	SeparateQuestionKey       = "ai-question"
+	SeparateAnswerKey         = "ai-answer"
 	BuiltinToolCallsKey       = "tool_calls"
 	BuiltinReasoningKey       = "reasoning"
 	BuiltinFunctionCallKey    = "function_call"
@@ -218,6 +222,11 @@ func getDefaultAttributes() []Attribute {
 		{
 			Key:        BuiltinToolCallsKey,
 			ApplyToLog: true,
+		},
+		{
+			Key:        BuiltinFunctionCallKey,
+			ApplyToLog: true,
+			Rule:       RuleAppend,
 		},
 		{
 			Key:        BuiltinReasoningTokens,
@@ -476,14 +485,63 @@ type AIStatisticsConfig struct {
 	// 默认 false：不截断，完整记录 question/answer/messages 等字段，
 	// 需配合 log-pilot 取消单条日志长度限制（见部署文档）。
 	// true：按 value_length_limit / max_attribute_bytes / max_log_body_bytes 截断。
-	enableLogTruncate         bool
-	valueLengthLimit          int
-	enablePathSuffixes        []string
-	enableContentTypes        []string
-	sessionIdHeader           string
-	RedisClient               wrapper.RedisClient
-	maxLogBodyBytes           int
-	maxAttributeBytes         int
+	enableLogTruncate  bool
+	valueLengthLimit   int
+	enablePathSuffixes []string
+	enableContentTypes []string
+	sessionIdHeader    string
+	RedisClient        wrapper.RedisClient
+	maxLogBodyBytes    int
+	maxAttributeBytes  int
+}
+
+func isQuestionAttributeKey(key string) bool {
+	return key == BuiltinQuestionKey || key == SeparateQuestionKey
+}
+
+func isAnswerAttributeKey(key string) bool {
+	return key == BuiltinAnswerKey || key == SeparateAnswerKey
+}
+
+func hasAttributeKey(attributes []Attribute, key string) bool {
+	for _, attribute := range attributes {
+		if attribute.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (config AIStatisticsConfig) hasSeparateQuestion() bool {
+	return hasAttributeKey(config.attributes, SeparateQuestionKey)
+}
+
+func (config AIStatisticsConfig) hasSeparateAnswer() bool {
+	return hasAttributeKey(config.attributes, SeparateAnswerKey)
+}
+
+// mergeAttributesWithDefaults 保留显式 attributes，同时补齐未显式配置的默认属性。
+// 使用 ai-question/ai-answer 时，只 suppress 对应的内置 question/answer，避免重复提取和写入 ai_log。
+func mergeAttributesWithDefaults(defaults, custom []Attribute, suppressQuestion, suppressAnswer bool) []Attribute {
+	customKeys := make(map[string]struct{}, len(custom))
+	for _, attribute := range custom {
+		customKeys[attribute.Key] = struct{}{}
+	}
+
+	merged := append([]Attribute(nil), custom...)
+	for _, attribute := range defaults {
+		if suppressQuestion && attribute.Key == BuiltinQuestionKey {
+			continue
+		}
+		if suppressAnswer && attribute.Key == BuiltinAnswerKey {
+			continue
+		}
+		if _, exists := customKeys[attribute.Key]; exists {
+			continue
+		}
+		merged = append(merged, attribute)
+	}
+	return merged
 }
 
 func generateMetricName(route, cluster, model, consumer, sourceIP, metricName string) string {
@@ -665,31 +723,41 @@ func parseConfig(configJson gjson.Result, config *AIStatisticsConfig) error {
 		config.valueLengthLimit = 3 * 1024
 	}
 
-	if useDefaultAttributes {
-		config.attributes = getDefaultAttributes()
-		if !configJson.Get("value_length_limit").Exists() {
-			config.valueLengthLimit = 3 * 1024
+	// 先解析显式 attributes。原实现仅在未启用默认属性时解析它们，且自定义列表会
+	// 整体替换默认列表，导致只配置 ai-question/ai-answer 时其余默认属性全部丢失。
+	customAttributes := make([]Attribute, 0, len(attributeConfigs))
+	for _, attributeConfig := range attributeConfigs {
+		attribute := Attribute{}
+		if err := json.Unmarshal([]byte(attributeConfig.Raw), &attribute); err != nil {
+			log.Errorf("parse config failed, %v", err)
+			return err
 		}
-		log.Infof("Using default attributes configuration")
-	} else if useDefaultResponseAttributes {
-		config.attributes = getDefaultResponseAttributes()
-		if !configJson.Get("value_length_limit").Exists() {
-			config.valueLengthLimit = 3 * 1024
+		if attribute.Rule != "" && attribute.Rule != RuleFirst && attribute.Rule != RuleReplace && attribute.Rule != RuleAppend {
+			return errors.New("value of rule must be one of [nil, first, replace, append]")
 		}
-		log.Infof("Using default response attributes configuration (lightweight mode)")
-	} else {
-		config.attributes = make([]Attribute, len(attributeConfigs))
-		for i, attributeConfig := range attributeConfigs {
-			attribute := Attribute{}
-			err := json.Unmarshal([]byte(attributeConfig.Raw), &attribute)
-			if err != nil {
-				log.Errorf("parse config failed, %v", err)
-				return err
-			}
-			if attribute.Rule != "" && attribute.Rule != RuleFirst && attribute.Rule != RuleReplace && attribute.Rule != RuleAppend {
-				return errors.New("value of rule must be one of [nil, first, replace, append]")
-			}
-			config.attributes[i] = attribute
+		// 这两个字段专供 accessLogFormat 独立引用，无需额外配置 as_separate_log_field。
+		if attribute.Key == SeparateQuestionKey || attribute.Key == SeparateAnswerKey {
+			attribute.AsSeparateLogField = true
+		}
+		customAttributes = append(customAttributes, attribute)
+	}
+
+	suppressQuestion := hasAttributeKey(customAttributes, SeparateQuestionKey)
+	suppressAnswer := hasAttributeKey(customAttributes, SeparateAnswerKey)
+	switch {
+	case useDefaultAttributes:
+		config.attributes = mergeAttributesWithDefaults(getDefaultAttributes(), customAttributes, suppressQuestion, suppressAnswer)
+		log.Infof("Using default attributes configuration merged with custom attributes")
+	case useDefaultResponseAttributes:
+		config.attributes = mergeAttributesWithDefaults(getDefaultResponseAttributes(), customAttributes, suppressQuestion, suppressAnswer)
+		log.Infof("Using default response attributes configuration merged with custom attributes (lightweight mode)")
+	default:
+		config.attributes = customAttributes
+		// 独立问答字段是默认属性模式的扩展：仅将 question/answer 移出 ai_log，
+		// 其余默认属性（reasoning、tool_calls、token 详情等）仍必须保留。
+		if suppressQuestion || suppressAnswer {
+			config.attributes = mergeAttributesWithDefaults(getDefaultAttributes(), customAttributes, suppressQuestion, suppressAnswer)
+			log.Infof("Using default attributes with separate question/answer log fields")
 		}
 	}
 
@@ -979,8 +1047,8 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config AIStatisticsConfig, body 
 	requestModel := "UNKNOWN"
 	if len(body) > 0 {
 		if model := gjson.GetBytes(body, "model"); model.Exists() {
-		    if model.Type == gjson.String{
-			    requestModel = model.String()
+			if model.Type == gjson.String {
+				requestModel = model.String()
 			}
 		}
 	}
@@ -1324,7 +1392,7 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 			case ResponseStreamingBody:
 				// answer 特殊处理：如果配置 value 为 choices.0.delta.content，
 				// 调用 extractStreamingMessage 提取 content + reasoning + tool_calls
-				if key == BuiltinAnswerKey && attribute.Value == AnswerPathOpenAIStreaming {
+				if isAnswerAttributeKey(key) && attribute.Value == AnswerPathOpenAIStreaming {
 					log.Infof("[AI-STAT-DEBUG] setAttr answer using extractStreamingMessage")
 					value = extractStreamingMessage(ctx, body, attribute.Rule, config.answerExtractLimit())
 				} else {
@@ -1333,7 +1401,7 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 			case ResponseBody:
 				// answer 特殊处理：如果配置 value 为 choices.0.message.content，
 				// 调用 extractOpenAIMessage 提取 content + reasoning + tool_calls
-				if key == BuiltinAnswerKey && attribute.Value == AnswerPathOpenAINonStreaming {
+				if isAnswerAttributeKey(key) && attribute.Value == AnswerPathOpenAINonStreaming {
 					log.Infof("[AI-STAT-DEBUG] setAttr answer using extractOpenAIMessage")
 					value = extractOpenAIMessage(body, config.answerExtractLimit())
 				} else {
@@ -1408,7 +1476,7 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 				log.Infof("[AI-STAT-DEBUG] setAttr AFTER replace: key=%s len=%d", key, len(strValue))
 				if config.valueLengthLimit > 0 && len(strValue) > config.valueLengthLimit {
 					origLen := len(strValue)
-					if key == "question" {
+					if isQuestionAttributeKey(key) {
 						// question 优先删除多模态占位符，尽量保留完整 text
 						cleaned := cleanMultimediaResiduals(strValue)
 						if len(cleaned) <= config.valueLengthLimit {
@@ -1416,7 +1484,7 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 						} else {
 							strValue = cleaned[:config.valueLengthLimit] + "..."
 						}
-					} else if key != BuiltinAnswerKey {
+					} else if !isAnswerAttributeKey(key) {
 						// 其他字段（answer 除外）两端保留、中间截断（保留上下文）
 						strValue = strValue[:config.valueLengthLimit/2] + "..." + strconv.Itoa(len(strValue)-config.valueLengthLimit) + "B>" + strValue[len(strValue)-config.valueLengthLimit/2:]
 					}
@@ -1458,20 +1526,20 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 }
 
 func isBuiltinAttribute(key string) bool {
-	return key == BuiltinQuestionKey || key == BuiltinAnswerKey || key == BuiltinToolCallsKey || key == BuiltinReasoningKey || key == BuiltinFunctionCallKey || key == BuiltinSystemKey ||
+	return isQuestionAttributeKey(key) || isAnswerAttributeKey(key) || key == BuiltinToolCallsKey || key == BuiltinReasoningKey || key == BuiltinFunctionCallKey || key == BuiltinSystemKey ||
 		key == BuiltinReasoningTokens || key == BuiltinCachedTokens ||
 		key == BuiltinInputTokenDetails || key == BuiltinOutputTokenDetails
 }
 
 func needsBodyBuffering(key string) bool {
-	return key == BuiltinAnswerKey || key == BuiltinToolCallsKey || key == BuiltinReasoningKey || key == BuiltinFunctionCallKey
+	return isAnswerAttributeKey(key) || key == BuiltinToolCallsKey || key == BuiltinReasoningKey || key == BuiltinFunctionCallKey
 }
 
 func getBuiltinAttributeDefaultSources(key string) []string {
 	switch key {
-	case BuiltinQuestionKey, BuiltinSystemKey:
+	case BuiltinQuestionKey, SeparateQuestionKey, BuiltinSystemKey:
 		return []string{RequestBody}
-	case BuiltinAnswerKey, BuiltinToolCallsKey, BuiltinReasoningKey, BuiltinFunctionCallKey:
+	case BuiltinAnswerKey, SeparateAnswerKey, BuiltinToolCallsKey, BuiltinReasoningKey, BuiltinFunctionCallKey:
 		return []string{ResponseStreamingBody, ResponseBody}
 	case BuiltinReasoningTokens, BuiltinCachedTokens, BuiltinInputTokenDetails, BuiltinOutputTokenDetails:
 		return []string{ResponseStreamingBody, ResponseBody}
@@ -1877,7 +1945,7 @@ func extractStreamingFunctionCall(data []byte) interface{} {
 func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsConfig, key, source string, body []byte, rule string) interface{} {
 	log.Infof("[AI-STAT-DEBUG] getBuiltinFallback START: key=%s source=%s bodyLen=%d", key, source, len(body))
 	switch key {
-	case BuiltinQuestionKey:
+	case BuiltinQuestionKey, SeparateQuestionKey:
 		if source == RequestBody {
 			// 优先尝试通用 chat/completions 格式
 			// 如果是多模态数组，提取所有 text 类型内容，避免 image base64 占用空间
@@ -1921,7 +1989,7 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 				return strValue
 			}
 		}
-	case BuiltinAnswerKey:
+	case BuiltinAnswerKey, SeparateAnswerKey:
 		if source == ResponseStreamingBody {
 			// 优先提取 content + tool_calls 合并（工具调用场景）
 			if value := extractStreamingMessage(ctx, body, rule, config.answerExtractLimit()); value != nil && value != "" {
@@ -2022,10 +2090,16 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			log.Infof("[AI-STAT-DEBUG] answer: all extraction paths failed for source=%s", source)
 		}
 	case BuiltinToolCallsKey:
-		// 流式场景：不再单独返回 tool_calls，由 extractStreamingMessage 统一合并到 answer 中，
-		// 这样可以避免 ai_log 中出现与 answer 平级的重复 tool_calls。
 		if source == ResponseStreamingBody {
-			log.Infof("[AI-STAT-DEBUG] getBuiltinFallback: BuiltinToolCallsKey in streaming mode returns nil, will be merged into answer")
+			// answer 独立输出时，ai_log 不再包含 answer，必须保留平级 tool_calls。
+			if config.hasSeparateAnswer() {
+				if buffer, ok := ctx.GetContext(CtxStreamingToolCallsBuffer).(*StreamingToolCallsBuffer); ok {
+					if toolCalls := getToolCallsFromBuffer(buffer); len(toolCalls) > 0 {
+						return toolCalls
+					}
+				}
+			}
+			// 默认模式维持原行为：tool_calls 合并到 answer，避免重复。
 			return nil
 		} else if source == ResponseBody {
 			if value := gjson.GetBytes(body, ToolCallsPathNonStreaming).Value(); value != nil {
@@ -2033,10 +2107,14 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			}
 		}
 	case BuiltinReasoningKey:
-		// 流式场景：不再单独返回 reasoning，由 extractStreamingMessage 统一合并到 answer 中，
-		// 这样可以避免 ai_log 中出现与 answer 平级的重复 reasoning。
 		if source == ResponseStreamingBody {
-			log.Infof("[AI-STAT-DEBUG] getBuiltinFallback: BuiltinReasoningKey in streaming mode returns nil, will be merged into answer")
+			// answer 独立输出时，从流式缓存恢复平级 reasoning，避免其随 answer 一起从 ai_log 消失。
+			if config.hasSeparateAnswer() {
+				if reasoning, ok := ctx.GetContext(CtxStreamingReasoning).(string); ok && reasoning != "" {
+					return reasoning
+				}
+			}
+			// 默认模式维持原行为：reasoning 合并到 answer，避免重复。
 			return nil
 		} else if source == ResponseBody {
 			// 非 JSON 格式
@@ -2055,9 +2133,13 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			}
 		}
 	case BuiltinFunctionCallKey:
-		// 流式场景：不再单独返回 function_call，由 extractStreamingMessage 统一合并到 answer 中，
 		if source == ResponseStreamingBody {
-			log.Infof("[AI-STAT-DEBUG] getBuiltinFallback: BuiltinFunctionCallKey in streaming mode returns nil, will be merged into answer")
+			if config.hasSeparateAnswer() {
+				if functionCall, ok := ctx.GetContext(CtxStreamingFuncCallData).(string); ok && functionCall != "" {
+					return functionCall
+				}
+			}
+			// 默认模式维持原行为：function_call 合并到 answer，避免重复。
 			return nil
 		} else if source == ResponseBody {
 			// 非 JSON 格式
@@ -2716,10 +2798,24 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 			log.Infof("[AI-STAT-DEBUG] collectAIAttr: key=%s NOT FOUND", key)
 		}
 	}
-	collectAIAttr("question")
+	separateQuestion := config.hasSeparateQuestion()
+	separateAnswer := config.hasSeparateAnswer()
+	if separateQuestion {
+		// filter state 中可能残留请求阶段写入的字段，最终输出前再次确保删除。
+		delete(aiLog, BuiltinQuestionKey)
+		delete(aiLog, SeparateQuestionKey)
+	} else {
+		collectAIAttr(BuiltinQuestionKey)
+	}
 	collectAIAttr("system")
-	// 修复：不再 collect reasoning / tool_calls / function_call 作为独立字段，
-	// 这些字段已经合并到 answer 中，避免 ai_log 中出现重复。
+	if separateAnswer {
+		// answer 独立输出后，其余响应信息必须作为平级属性继续留在 ai_log。
+		collectAIAttr(BuiltinReasoningKey)
+		collectAIAttr(BuiltinToolCallsKey)
+		collectAIAttr(BuiltinFunctionCallKey)
+		delete(aiLog, BuiltinAnswerKey)
+		delete(aiLog, SeparateAnswerKey)
+	}
 	collectAIAttr("messages")
 	collectAIAttr("session_id")
 	collectAIAttr("chat_id")
@@ -2731,7 +2827,9 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 	collectAIAttr("cached_tokens")
 	collectAIAttr("input_token_details")
 	collectAIAttr("output_token_details")
-	log.Infof("[AI-STAT-DEBUG] collectAIAttr: skipping reasoning/tool_calls/function_call (merged into answer)")
+	if !separateAnswer {
+		log.Infof("[AI-STAT-DEBUG] collectAIAttr: skipping reasoning/tool_calls/function_call (merged into answer)")
+	}
 
 	log.Infof("[AI-STAT-DEBUG] before summarize: maxAttributeBytes=%d", config.maxAttributeBytes)
 	for key, val := range aiLog {
@@ -2757,62 +2855,64 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 		}
 	}
 
-	// 构建复合 answer 对象：统一包含 content / function_call / tool_calls / reasoning
-	if v := ctx.GetUserAttribute("answer"); v != nil {
-		if jsonStr, ok := v.(string); ok && strings.HasPrefix(jsonStr, "{") {
-			var answerMap map[string]interface{}
-			if err := json.Unmarshal([]byte(jsonStr), &answerMap); err == nil {
-				// 对 content 和 reasoning 做超长截断
-				// 使用更严格的限制：maxAttributeBytes 的 80%，留余量给 JSON 结构
-				contentLimit := config.maxAttributeBytes * 4 / 10   // content 最多 40%
-				reasoningLimit := config.maxAttributeBytes * 3 / 10 // reasoning 最多 30%
-				if content, ok := answerMap["content"].(string); ok {
-					answerMap["content"] = summarizeAttribute("answer", content, contentLimit)
-				}
-				if reasoning, ok := answerMap["reasoning"].(string); ok {
-					answerMap["reasoning"] = summarizeAttribute("reasoning", reasoning, reasoningLimit)
-				}
-				if newJSON, err := json.Marshal(answerMap); err == nil {
-					aiLog["answer"] = string(newJSON)
-					log.Infof("[AI-STAT-DEBUG] buildAILogRecord answer JSON: len=%d max=%d", len(newJSON), config.maxAttributeBytes)
+	// 默认模式构建复合 answer 对象；独立 ai-answer 模式下禁止再向 ai_log 写入 answer。
+	if !separateAnswer {
+		if v := ctx.GetUserAttribute("answer"); v != nil {
+			if jsonStr, ok := v.(string); ok && strings.HasPrefix(jsonStr, "{") {
+				var answerMap map[string]interface{}
+				if err := json.Unmarshal([]byte(jsonStr), &answerMap); err == nil {
+					// 对 content 和 reasoning 做超长截断
+					// 使用更严格的限制：maxAttributeBytes 的 80%，留余量给 JSON 结构
+					contentLimit := config.maxAttributeBytes * 4 / 10   // content 最多 40%
+					reasoningLimit := config.maxAttributeBytes * 3 / 10 // reasoning 最多 30%
+					if content, ok := answerMap["content"].(string); ok {
+						answerMap["content"] = summarizeAttribute("answer", content, contentLimit)
+					}
+					if reasoning, ok := answerMap["reasoning"].(string); ok {
+						answerMap["reasoning"] = summarizeAttribute("reasoning", reasoning, reasoningLimit)
+					}
+					if newJSON, err := json.Marshal(answerMap); err == nil {
+						aiLog["answer"] = string(newJSON)
+						log.Infof("[AI-STAT-DEBUG] buildAILogRecord answer JSON: len=%d max=%d", len(newJSON), config.maxAttributeBytes)
+					} else {
+						aiLog["answer"] = jsonStr
+					}
 				} else {
-					aiLog["answer"] = jsonStr
+					aiLog["answer"] = summarizeAttribute("answer", jsonStr, config.maxAttributeBytes)
 				}
 			} else {
-				aiLog["answer"] = summarizeAttribute("answer", jsonStr, config.maxAttributeBytes)
+				// 非 JSON 字符串，包装为固定格式
+				content := fmt.Sprint(v)
+				answerMap := map[string]interface{}{
+					"content":       summarizeAttribute("answer", content, config.maxAttributeBytes*4/10),
+					"function_call": "",
+					"tool_calls":    []interface{}{},
+					"reasoning":     "",
+				}
+				newJSON, _ := json.Marshal(answerMap)
+				aiLog["answer"] = string(newJSON)
+				log.Infof("[AI-STAT-DEBUG] buildAILogRecord answer non-JSON: len=%d", len(newJSON))
 			}
 		} else {
-			// 非 JSON 字符串，包装为固定格式
-			content := fmt.Sprint(v)
-			answerMap := map[string]interface{}{
-				"content":       summarizeAttribute("answer", content, config.maxAttributeBytes*4/10),
+			// 无 answer，生成空对象
+			emptyAnswer := map[string]interface{}{
+				"content":       "",
 				"function_call": "",
 				"tool_calls":    []interface{}{},
 				"reasoning":     "",
 			}
-			newJSON, _ := json.Marshal(answerMap)
-			aiLog["answer"] = string(newJSON)
-			log.Infof("[AI-STAT-DEBUG] buildAILogRecord answer non-JSON: len=%d", len(newJSON))
+			emptyJSON, _ := json.Marshal(emptyAnswer)
+			aiLog["answer"] = string(emptyJSON)
 		}
-	} else {
-		// 无 answer，生成空对象
-		emptyAnswer := map[string]interface{}{
-			"content":       "",
-			"function_call": "",
-			"tool_calls":    []interface{}{},
-			"reasoning":     "",
-		}
-		emptyJSON, _ := json.Marshal(emptyAnswer)
-		aiLog["answer"] = string(emptyJSON)
 	}
 
-	// 删除冗余字段：reasoning/tool_calls/function_call 已合并到 answer 中，
-	// 避免日志中出现重复的 reasoning（流式场景中 WriteUserAttributeToLogWithKey
-	// 会把这些字段写入 wasm.ai_log，导致 buildAILogRecord 加载后出现重复）
-	delete(aiLog, "reasoning")
-	delete(aiLog, "tool_calls")
-	delete(aiLog, "function_call")
-	log.Infof("[AI-STAT-DEBUG] removed redundant fields from aiLog: reasoning, tool_calls, function_call")
+	if !separateAnswer {
+		// 仅默认模式删除冗余字段；answer 独立输出时，这些字段是 ai_log 中保留响应详情的唯一位置。
+		delete(aiLog, BuiltinReasoningKey)
+		delete(aiLog, BuiltinToolCallsKey)
+		delete(aiLog, BuiltinFunctionCallKey)
+		log.Infof("[AI-STAT-DEBUG] removed redundant fields from aiLog: reasoning, tool_calls, function_call")
+	}
 
 	record.AILog = aiLog
 
@@ -2906,7 +3006,7 @@ func summarizeAttribute(key string, value interface{}, maxBytes int) interface{}
 	}
 
 	var truncated string
-	if key == "question" {
+	if isQuestionAttributeKey(key) {
 		// question 优先删除多模态占位符，尽量保留完整 text
 		cleaned := cleanMultimediaResiduals(str)
 		log.Infof("[AI-STAT-DEBUG] summarizeAttribute AFTER cleanMM: key=%s len=%d", key, len(cleaned))
