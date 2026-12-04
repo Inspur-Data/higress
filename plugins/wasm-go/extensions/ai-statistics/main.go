@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,13 +44,17 @@ func init() {
 		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
 		wrapper.ProcessStreamingResponseBody(onHttpStreamingBody),
 		wrapper.ProcessResponseBody(onHttpResponseBody),
-		wrapper.WithRebuildAfterRequests[AIStatisticsConfig](1000),
-		wrapper.WithRebuildMaxMemBytes[AIStatisticsConfig](200*1024*1024),
+		wrapper.WithRebuildMaxMemBytes[AIStatisticsConfig](vmRebuildMaxMemBytes),
 	)
 }
 
 const (
 	defaultMaxBodyBytes uint32 = 100 * 1024 * 1024
+	// VM 仅在达到内存阈值时重建，不再按请求次数重建。
+	vmRebuildMaxMemBytes = 200 * 1024 * 1024
+	// 请求体缓冲上限不能超过 VM 重建内存阈值。
+	maxRequestBodyBytesCeiling = vmRebuildMaxMemBytes
+	ctxKeySseFramer            = "sseFramer"
 	// Context consts
 	StatisticsRequestStartTime = "ai-statistics-request-start-time"
 	StatisticsFirstTokenTime   = "ai-statistics-first-token-time"
@@ -95,6 +100,7 @@ const (
 	ResponseType           = "response_type"
 	ChatID                 = "chat_id"
 	ChatRound              = "chat_round"
+	LLMFailureCount        = "llm_failure_count"
 
 	// Inner span attributes
 	ArmsSpanKind     = "gen_ai.span.kind"
@@ -173,16 +179,6 @@ const (
 	CtxBackendUpstreamAddress   = "ai_statistics_backend_upstream_address"
 	CtxFailureReason            = "ai_statistics_failure_reason"
 	CtxIsFallbackRoute          = "ai_statistics_is_fallback_route"
-
-	// DefaultMaxLogBodyBytes 默认 6KB。
-	// 仅在 enable_log_truncate=true 时生效：log-pilot 默认单条日志上限 8KB，
-	// access log 其他字段约 2-3KB，因此 ai_log 需控制在 6KB 以内，确保单条总日志不超过 8KB。
-	// enable_log_truncate=false（默认）时不做任何截断，需配合 log-pilot 取消单条日志长度限制。
-	DefaultMaxLogBodyBytes = 6 * 1024
-	// DefaultMaxAttributeBytes 默认 1536B (1.5KB)。
-	// 仅在 enable_log_truncate=true 时生效：单个属性（question/answer/messages）最多保留 1.5KB，
-	// 超长时先替换多模态占位符，再两端保留、中间截断。
-	DefaultMaxAttributeBytes = 1536
 
 	// Embedding & Rerank paths
 	QuestionPathEmbedding = "input"
@@ -419,23 +415,44 @@ func extractClaudeStreamingToolCalls(data []byte, buffer *StreamingToolCallsBuff
 	return buffer
 }
 
+// getToolCallsFromBuffer converts the buffer to a sorted slice of tool calls
 func getToolCallsFromBuffer(buffer *StreamingToolCallsBuffer) []ToolCall {
 	if buffer == nil || len(buffer.ToolCalls) == 0 {
 		return nil
 	}
 
-	maxIndex := 0
-	for idx := range buffer.ToolCalls {
-		if idx > maxIndex {
-			maxIndex = idx
+	if len(buffer.ToolCalls) == 1 {
+		for index, tc := range buffer.ToolCalls {
+			if index >= 0 {
+				return []ToolCall{*tc}
+			}
 		}
+		return []ToolCall{}
 	}
 
 	result := make([]ToolCall, 0, len(buffer.ToolCalls))
-	for i := 0; i <= maxIndex; i++ {
-		if tc, exists := buffer.ToolCalls[i]; exists {
-			result = append(result, *tc)
+	// Probe only the entry count, never the maximum index. Contiguous indexes
+	// need no sorting or extra allocation.
+	for index := 0; index < len(buffer.ToolCalls); index++ {
+		tc, exists := buffer.ToolCalls[index]
+		if !exists {
+			break
 		}
+		result = append(result, *tc)
+	}
+	if len(result) == len(buffer.ToolCalls) {
+		return result
+	}
+	result = result[:0]
+	indexes := make([]int, 0, len(buffer.ToolCalls))
+	for index := range buffer.ToolCalls {
+		if index >= 0 {
+			indexes = append(indexes, index)
+		}
+	}
+	slices.Sort(indexes)
+	for _, index := range indexes {
+		result = append(result, *buffer.ToolCalls[index])
 	}
 	return result
 }
@@ -481,18 +498,13 @@ type AIStatisticsConfig struct {
 	shouldBufferStreamingBody bool
 	shouldBufferRequestBody   bool
 	disableOpenaiUsage        bool
-	// enableLogTruncate 是否对 ai_log 长文本字段做截断。
-	// 默认 false：不截断，完整记录 question/answer/messages 等字段，
-	// 需配合 log-pilot 取消单条日志长度限制（见部署文档）。
-	// true：按 value_length_limit / max_attribute_bytes / max_log_body_bytes 截断。
-	enableLogTruncate  bool
-	valueLengthLimit   int
-	enablePathSuffixes []string
-	enableContentTypes []string
-	sessionIdHeader    string
-	RedisClient        wrapper.RedisClient
-	maxLogBodyBytes    int
-	maxAttributeBytes  int
+	enablePathSuffixes        []string
+	enableContentTypes        []string
+	sessionIdHeader           string
+	RedisClient               wrapper.RedisClient
+	// Maximum request body buffer size in bytes. Configurable via
+	// max_request_body_bytes; defaults to defaultMaxBodyBytes.
+	maxRequestBodyBytes uint32
 }
 
 func isQuestionAttributeKey(key string) bool {
@@ -575,6 +587,9 @@ func getAPIName() (string, error) {
 func extractModelFromURLPath(requestPath string) string {
 	if requestPath == "" {
 		return ""
+	}
+	if queryPos := strings.IndexByte(requestPath, '?'); queryPos >= 0 {
+		requestPath = requestPath[:queryPos]
 	}
 	// Gemini API: /v1/models/{model}:generateContent 或 /v1/models/{model}:streamGenerateContent
 	if strings.Contains(requestPath, "/models/") {
@@ -711,17 +726,20 @@ func parseConfig(configJson gjson.Result, config *AIStatisticsConfig) error {
 
 	attributeConfigs := configJson.Get("attributes").Array()
 
-	// enable_log_truncate：是否对 ai_log 长文本字段做截断。
-	// 默认 false：不做任何截断，完整记录 question/answer/messages 等字段。
-	// 置为 true 时按 value_length_limit / max_attribute_bytes / max_log_body_bytes 截断，
-	// 适用于 log-pilot 仍有单条日志长度限制（默认 8KB）的环境。
-	config.enableLogTruncate = configJson.Get("enable_log_truncate").Bool()
-
-	if configJson.Get("value_length_limit").Exists() {
-		config.valueLengthLimit = int(configJson.Get("value_length_limit").Int())
-	} else {
-		config.valueLengthLimit = 3 * 1024
+	// Maximum request body buffer size. This is a request buffering safeguard,
+	// not a log truncation setting.
+	config.maxRequestBodyBytes = defaultMaxBodyBytes
+	if limitJson := configJson.Get("max_request_body_bytes"); limitJson.Exists() {
+		if limitJson.Type != gjson.Number {
+			return fmt.Errorf("max_request_body_bytes must be a number, got %s", limitJson.Raw)
+		}
+		limit := limitJson.Int()
+		if limit <= 0 || limit > maxRequestBodyBytesCeiling {
+			return fmt.Errorf("max_request_body_bytes must be in the range (0, %d], got %s", maxRequestBodyBytesCeiling, limitJson.Raw)
+		}
+		config.maxRequestBodyBytes = uint32(limit)
 	}
+	log.Infof("request body buffer limit: %d bytes", config.maxRequestBodyBytes)
 
 	// 先解析显式 attributes。原实现仅在未启用默认属性时解析它们，且自定义列表会
 	// 整体替换默认列表，导致只配置 ai-question/ai-answer 时其余默认属性全部丢失。
@@ -839,61 +857,6 @@ func parseConfig(configJson gjson.Result, config *AIStatisticsConfig) error {
 		log.Errorf("redisClient is not ready")
 		return errors.New("redisClient is not ready")
 	}
-
-	if configJson.Get("max_log_body_bytes").Exists() {
-		config.maxLogBodyBytes = int(configJson.Get("max_log_body_bytes").Int())
-	} else {
-		config.maxLogBodyBytes = DefaultMaxLogBodyBytes
-	}
-	if configJson.Get("max_attribute_bytes").Exists() {
-		config.maxAttributeBytes = int(configJson.Get("max_attribute_bytes").Int())
-	} else {
-		config.maxAttributeBytes = DefaultMaxAttributeBytes
-	}
-
-	if !config.enableLogTruncate {
-		// 未开启截断：所有长度限制置为 0（表示不限制），完整输出 ai_log。
-		config.valueLengthLimit = 0
-		config.maxLogBodyBytes = 0
-		config.maxAttributeBytes = 0
-		log.Infof("enable_log_truncate=false, ai_log length limits disabled (no truncation). " +
-			"Make sure log-pilot single-log length limit is lifted, otherwise long logs may be truncated by log-pilot.")
-	} else {
-		// 开启截断后的安全建议值：log-pilot 单条日志上限 8KB，access log 其他字段约 2-3KB。
-		// 如果配置值超过安全建议值，打印 warning 但不强制覆盖（配置优先）。
-		const suggestMaxLogBodyBytes = 6 * 1024
-		const suggestMaxAttributeBytes = 1536
-		const suggestValueLengthLimit = 3 * 1024
-		if config.maxLogBodyBytes > suggestMaxLogBodyBytes {
-			log.Warnf("max_log_body_bytes=%d exceeds suggested safe value %d, "+
-				"log-pilot may truncate logs exceeding ~16KB",
-				config.maxLogBodyBytes, suggestMaxLogBodyBytes)
-		}
-		if config.maxAttributeBytes > suggestMaxAttributeBytes {
-			log.Warnf("max_attribute_bytes=%d exceeds suggested safe value %d, "+
-				"large fields may cause total log size to exceed limit",
-				config.maxAttributeBytes, suggestMaxAttributeBytes)
-		}
-		if config.valueLengthLimit > suggestValueLengthLimit {
-			log.Warnf("value_length_limit=%d exceeds suggested safe value %d, "+
-				"base64 data may escape replacement if truncated before processing",
-				config.valueLengthLimit, suggestValueLengthLimit)
-		}
-
-		// 无效值（<=0）回退到默认值
-		if config.maxLogBodyBytes <= 0 {
-			config.maxLogBodyBytes = DefaultMaxLogBodyBytes
-		}
-		if config.maxAttributeBytes <= 0 {
-			config.maxAttributeBytes = DefaultMaxAttributeBytes
-		}
-		if config.valueLengthLimit <= 0 {
-			config.valueLengthLimit = suggestValueLengthLimit
-		}
-	}
-
-	log.Infof("[AI-STAT-DEBUG] parseConfig final: enableLogTruncate=%v maxLogBodyBytes=%d maxAttributeBytes=%d valueLengthLimit=%d",
-		config.enableLogTruncate, config.maxLogBodyBytes, config.maxAttributeBytes, config.valueLengthLimit)
 
 	return nil
 }
@@ -1015,7 +978,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config AIStatisticsConfig) ty
 		log.Debugf("[AI-STATISTICS-DEBUG] model not found in URL path: %s", requestPath)
 	}
 
-	ctx.SetRequestBodyBufferLimit(defaultMaxBodyBytes)
+	ctx.SetRequestBodyBufferLimit(config.maxRequestBodyBytes)
 
 	sessionId := extractSessionId(config.sessionIdHeader)
 	if sessionId != "" {
@@ -1055,10 +1018,8 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config AIStatisticsConfig, body 
 	if requestModel == "UNKNOWN" {
 		requestPath := ctx.GetStringContext(RequestPath, "")
 		if strings.Contains(requestPath, "generateContent") || strings.Contains(requestPath, "streamGenerateContent") {
-			reg := regexp.MustCompile(`^.*/(?P<<api_version>[^/]+)/models/(?P<<model>[^:]+):\w+Content$`)
-			matches := reg.FindStringSubmatch(requestPath)
-			if len(matches) == 3 {
-				requestModel = matches[2]
+			if model := extractModelFromURLPath(requestPath); model != "" {
+				requestModel = model
 			}
 		}
 	}
@@ -1204,9 +1165,17 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config AIStatisticsConfig) t
 	return types.ActionContinue
 }
 
-func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, data []byte, endOfStream bool) []byte {
+func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, data []byte, endOfStream bool) (ret []byte) {
+	// 可观测性异常不阻塞响应；发生 panic 时原样返回当前 chunk。
+	ret = data
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorf("ai-statistics: streaming observability panic recovered, passing response through unchanged: %v", r)
+		}
+	}()
+
 	if ctx.GetBoolContext(SkipProcessing, false) {
-		return data
+		return ret
 	}
 
 	if config.shouldBufferStreamingBody {
@@ -1232,7 +1201,7 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, dat
 	requestStartTime, ok := ctx.GetContext(StatisticsRequestStartTime).(int64)
 	if !ok {
 		log.Error("failed to get requestStartTime from http context")
-		return data
+		return ret
 	}
 
 	if ctx.GetContext(StatisticsFirstTokenTime) == nil {
@@ -1241,21 +1210,18 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, dat
 		ctx.SetUserAttribute(LLMFirstTokenDuration, firstTokenTime-requestStartTime)
 	}
 
-	if !config.disableOpenaiUsage {
-		if usage := tokenusage.GetTokenUsage(ctx, data); usage.TotalToken > 0 {
-			setSpanAttribute(ArmsTotalToken, usage.TotalToken)
-			setSpanAttribute(ArmsModelName, usage.Model)
-			setSpanAttribute(ArmsInputToken, usage.InputToken)
-			setSpanAttribute(ArmsOutputToken, usage.OutputToken)
-
-			if len(usage.InputTokenDetails) > 0 {
-				ctx.SetContext(tokenusage.CtxKeyInputTokenDetails, usage.InputTokenDetails)
-			}
-			if len(usage.OutputTokenDetails) > 0 {
-				ctx.SetContext(tokenusage.CtxKeyOutputTokenDetails, usage.OutputTokenDetails)
-			}
-
-			_ = ctx.WriteUserAttributeToLogWithKey(wrapper.AILogKey)
+	// 一个回调可能只包含 SSE 事件的一部分；token usage 和错误检测只消费完整事件。
+	framer, ok := ctx.GetContext(ctxKeySseFramer).(*sseFramer)
+	if !ok || framer == nil {
+		framer = &sseFramer{}
+		ctx.SetContext(ctxKeySseFramer, framer)
+	}
+	for _, event := range framer.frameCallback(data) {
+		if !config.disableOpenaiUsage {
+			processTokenUsageEvent(ctx, event)
+		}
+		if !ctx.GetBoolContext("hasStreamError", false) && isErrorResponse(event) {
+			ctx.SetContext("hasStreamError", true)
 		}
 	}
 
@@ -1288,6 +1254,9 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, dat
 	ctx.SetContext(CtxStreamingToolCallsBuffer, toolCallsBuffer)
 
 	if endOfStream {
+		if overflowCount := framer.drain(); overflowCount > 0 {
+			log.Debugf("ai-statistics: sse framer discarded %d oversized incomplete event(s)", overflowCount)
+		}
 		responseEndTime := time.Now().UnixMilli()
 		ctx.SetUserAttribute(LLMServiceDuration, responseEndTime-requestStartTime)
 
@@ -1306,7 +1275,11 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, dat
 		debugLogAiLog(ctx)
 		_ = ctx.WriteUserAttributeToLogWithKey(wrapper.AILogKey)
 
-		writeMetric(ctx, config)
+		bodyForMetric := data
+		if len(streamingBodyBuffer) > 0 {
+			bodyForMetric = streamingBodyBuffer
+		}
+		writeMetric(ctx, config, bodyForMetric)
 		if !ctx.GetBoolContext(CtxAILogOutput, false) {
 			log.Debugf("[AI-LOG] streaming body end, outputting success log")
 			outputAILog(ctx, config)
@@ -1314,7 +1287,97 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, dat
 			log.Debugf("[AI-LOG] streaming body end, skipping duplicate log")
 		}
 	}
-	return data
+	return ret
+}
+
+// getTokenUsage is an indirection over tokenusage.GetTokenUsage so integration
+// tests can inject an observability-side panic and pin the fail-open contract
+// (Design #4249 T-19). It is never reassigned in production.
+var getTokenUsage = tokenusage.GetTokenUsage
+
+// inputTokenDetailsProbePaths and outputTokenDetailsProbePaths mirror exactly
+// the paths tokenusage.ExtractInputTokenDetails / ExtractOutputTokenDetails
+// read (github.com/higress-group/wasm-go/pkg/tokenusage). They are used to
+// detect field PRESENCE in a framed event so the token-details policy can
+// distinguish "absent" (retain the previously recorded map) from "present"
+// (replace the whole map with the event's value). Keep in sync with
+// tokenusage: a details-path addition there must be mirrored here, which fails
+// loudly in review (Design #4249).
+var inputTokenDetailsProbePaths = []string{
+	tokenusage.UsageInputTokensDetailsPathOpenAIChatCompletions,
+	tokenusage.UsageInputTokensDetailsPathOpenAIResponses,
+	tokenusage.UsageInputTokensDetailsPathDoubao,
+	tokenusage.UsageInputTokensDetailsPathGemini,
+	tokenusage.UsageMetadataCachedContentTokenCountPathGemini,
+	tokenusage.UsageMetadataToolUsePromptTokenCountPathGemini,
+	tokenusage.UsageCacheCreationInputTokensPathAnthropicMessages,
+	tokenusage.UsageCacheReadInputTokensPathAnthropicMessages,
+}
+
+var outputTokenDetailsProbePaths = []string{
+	tokenusage.UsageOutputTokensDetailsPathOpenAIChatCompletions,
+	tokenusage.UsageOutputTokensDetailsPathOpenAIResponses,
+	tokenusage.UsageOutputTokensDetailsPathDoubao,
+	tokenusage.UsageOutputTokensDetailsPathGemini,
+	tokenusage.UsageMetadataThoughtsTokenCountPathGemini,
+	tokenusage.UsageGeneratedImagesPathDoubao,
+}
+
+// processTokenUsageEvent records token usage from one complete framed SSE
+// event. Scalar merge semantics stay entirely inside tokenusage.GetTokenUsage
+// (an event's explicit value wins; otherwise the stored attribute is reused;
+// values are never summed across events). The token-details policy of Design
+// #4249 is applied around the call: replace the details map when the event
+// carries the corresponding details field, retain the previously recorded map
+// when it does not, never sum, and keep the context layer and the
+// user-attribute layer synchronized. tokenusage creates fresh details maps per
+// call and writes them to the user-attribute layer unconditionally, so without
+// this policy a usage-bearing event that omits details would wipe previously
+// recorded details with an empty map.
+func processTokenUsageEvent(ctx wrapper.HttpContext, event []byte) {
+	// Snapshot the previously recorded details maps BEFORE the call. The
+	// context layer is the source of truth: ai-statistics only ever writes it
+	// with effective (non-nil) maps.
+	prevInputDetails, _ := ctx.GetContext(tokenusage.CtxKeyInputTokenDetails).(map[string]int64)
+	prevOutputDetails, _ := ctx.GetContext(tokenusage.CtxKeyOutputTokenDetails).(map[string]int64)
+
+	usage := getTokenUsage(ctx, event)
+
+	inputDetails := prevInputDetails
+	if wrapper.GetValueFromBody(event, inputTokenDetailsProbePaths) != nil {
+		inputDetails = usage.InputTokenDetails
+	}
+	outputDetails := prevOutputDetails
+	if wrapper.GetValueFromBody(event, outputTokenDetailsProbePaths) != nil {
+		outputDetails = usage.OutputTokenDetails
+	}
+	// Write the effective maps to BOTH layers, undoing tokenusage's
+	// unconditional empty-map user-attribute write when the event omitted the
+	// details. A nil effective map (no details ever seen) skips both writes so
+	// intact-event behavior stays byte-equivalent to before: tokenusage's empty
+	// map remains in the user-attribute layer and the context layer stays
+	// unset.
+	if inputDetails != nil {
+		ctx.SetContext(tokenusage.CtxKeyInputTokenDetails, inputDetails)
+		ctx.SetUserAttribute(tokenusage.CtxKeyInputTokenDetails, inputDetails)
+	}
+	if outputDetails != nil {
+		ctx.SetContext(tokenusage.CtxKeyOutputTokenDetails, outputDetails)
+		ctx.SetUserAttribute(tokenusage.CtxKeyOutputTokenDetails, outputDetails)
+	}
+
+	if usage.TotalToken > 0 {
+		// Set span attributes for ARMS. Repeated writes across multiple usage
+		// events are per-key last-write-wins, so the final complete usage event
+		// determines the span (Design #4249 output consistency).
+		setSpanAttribute(ArmsTotalToken, usage.TotalToken)
+		setSpanAttribute(ArmsModelName, usage.Model)
+		setSpanAttribute(ArmsInputToken, usage.InputToken)
+		setSpanAttribute(ArmsOutputToken, usage.OutputToken)
+
+		// Write once
+		_ = ctx.WriteUserAttributeToLogWithKey(wrapper.AILogKey)
+	}
 }
 
 func onHttpResponseBody(ctx wrapper.HttpContext, config AIStatisticsConfig, body []byte) types.Action {
@@ -1358,7 +1421,7 @@ func onHttpResponseBody(ctx wrapper.HttpContext, config AIStatisticsConfig, body
 	debugLogAiLog(ctx)
 	_ = ctx.WriteUserAttributeToLogWithKey(wrapper.AILogKey)
 
-	writeMetric(ctx, config)
+	writeMetric(ctx, config, body)
 	if !ctx.GetBoolContext(CtxAILogOutput, false) {
 		log.Debugf("[AI-LOG] response body processed, outputting success log")
 		outputAILog(ctx, config)
@@ -1390,20 +1453,18 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 			case ResponseHeader:
 				value, _ = proxywasm.GetHttpResponseHeader(attribute.Value)
 			case ResponseStreamingBody:
-				// answer 特殊处理：如果配置 value 为 choices.0.delta.content，
-				// 调用 extractStreamingMessage 提取 content + reasoning + tool_calls
-				if isAnswerAttributeKey(key) && attribute.Value == AnswerPathOpenAIStreaming {
+				// 内置 answer 维持复合消息格式；独立 ai-answer 只提取具体回复文本。
+				if key == BuiltinAnswerKey && attribute.Value == AnswerPathOpenAIStreaming {
 					log.Infof("[AI-STAT-DEBUG] setAttr answer using extractStreamingMessage")
-					value = extractStreamingMessage(ctx, body, attribute.Rule, config.answerExtractLimit())
+					value = extractStreamingMessage(ctx, body, attribute.Rule)
 				} else {
 					value = extractStreamingBodyByJsonPath(body, attribute.Value, attribute.Rule)
 				}
 			case ResponseBody:
-				// answer 特殊处理：如果配置 value 为 choices.0.message.content，
-				// 调用 extractOpenAIMessage 提取 content + reasoning + tool_calls
-				if isAnswerAttributeKey(key) && attribute.Value == AnswerPathOpenAINonStreaming {
+				// 内置 answer 维持复合消息格式；独立 ai-answer 只提取具体回复文本。
+				if key == BuiltinAnswerKey && attribute.Value == AnswerPathOpenAINonStreaming {
 					log.Infof("[AI-STAT-DEBUG] setAttr answer using extractOpenAIMessage")
-					value = extractOpenAIMessage(body, config.answerExtractLimit())
+					value = extractOpenAIMessage(body)
 				} else {
 					value = gjson.GetBytes(body, attribute.Value).Value()
 				}
@@ -1467,32 +1528,8 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 				log.Infof("[AI-STAT-DEBUG] setAttr SKIP nil: key=%s", key)
 				formattedValue = nil
 			} else {
-				// 先替换多模态占位符，再检查长度限制。
-				// 必须在 valueLengthLimit 截断之前替换，否则截断会破坏
-				// data URI 完整性，导致 base64 数据逃过替换。
-				strValue := fmt.Sprint(value)
-				log.Infof("[AI-STAT-DEBUG] setAttr BEFORE replace: key=%s len=%d vll=%d", key, len(strValue), config.valueLengthLimit)
-				strValue = replaceMultimediaWithPlaceholders(strValue)
-				log.Infof("[AI-STAT-DEBUG] setAttr AFTER replace: key=%s len=%d", key, len(strValue))
-				if config.valueLengthLimit > 0 && len(strValue) > config.valueLengthLimit {
-					origLen := len(strValue)
-					if isQuestionAttributeKey(key) {
-						// question 优先删除多模态占位符，尽量保留完整 text
-						cleaned := cleanMultimediaResiduals(strValue)
-						if len(cleaned) <= config.valueLengthLimit {
-							strValue = cleaned
-						} else {
-							strValue = cleaned[:config.valueLengthLimit] + "..."
-						}
-					} else if !isAnswerAttributeKey(key) {
-						// 其他字段（answer 除外）两端保留、中间截断（保留上下文）
-						strValue = strValue[:config.valueLengthLimit/2] + "..." + strconv.Itoa(len(strValue)-config.valueLengthLimit) + "B>" + strValue[len(strValue)-config.valueLengthLimit/2:]
-					}
-					// answer 字段不做 valueLengthLimit 截断，避免破坏内部 JSON 结构；
-					// 其长度控制由 buildAILogRecord 中的 summarizeAttribute 统一处理。
-					log.Infof("[AI-STAT-DEBUG] setAttr VLL truncate: key=%s %d->%d vll=%d", key, origLen, len(strValue), config.valueLengthLimit)
-				}
-				formattedValue = strValue
+				// 日志属性始终保留完整值，不再替换多媒体内容或按长度截断。
+				formattedValue = fmt.Sprint(value)
 				log.Infof("[AI-STAT-DEBUG] setAttr FINAL: key=%s len=%d type=%T", key, len(fmt.Sprint(formattedValue)), formattedValue)
 			}
 		}
@@ -1604,33 +1641,6 @@ func extractTextFromMultimodalContent(body []byte) string {
 	return ""
 }
 
-// cleanMultimediaResiduals 删除字符串中的多模态占位符及其周围 JSON/Go-map 结构残留，
-// 最大化保留纯文本内容。用于 question 超长时的优先保留 text 策略。
-func cleanMultimediaResiduals(str string) string {
-	// 1. 删除标准多模态占位符
-	for _, ph := range []string{"[image]", "[video]", "[audio]", "[file]", "[base64 data]"} {
-		str = strings.ReplaceAll(str, ph, "")
-	}
-
-	// 2. 删除 Go fmt 输出的 map 结构残留（包含 image_url 的 map 块）
-	str = regexp.MustCompile(`map\[[^\]]*image_url[^\]]*\]`).ReplaceAllString(str, "")
-
-	// 3. 清理空的 map/object/array
-	str = regexp.MustCompile(`map\[\]`).ReplaceAllString(str, "")
-	str = regexp.MustCompile(`\{\s*\}`).ReplaceAllString(str, "")
-	str = regexp.MustCompile(`\[\s*\]`).ReplaceAllString(str, "")
-
-	// 4. 清理多余分隔符
-	str = regexp.MustCompile(`,\s*,+`).ReplaceAllString(str, ",")
-	str = regexp.MustCompile(`\[\s*,`).ReplaceAllString(str, "[")
-	str = regexp.MustCompile(`,\s*\]`).ReplaceAllString(str, "]")
-	str = regexp.MustCompile(`\{\s*,`).ReplaceAllString(str, "{")
-	str = regexp.MustCompile(`,\s*\}`).ReplaceAllString(str, "}")
-	str = strings.TrimSpace(str)
-
-	return str
-}
-
 // extractEmbeddingAnswer 从 Embedding 模型响应中提取摘要信息。
 // 返回格式: "N embedding(s) of dimension D, tokens: prompt=X total=Y"
 func extractEmbeddingAnswer(body []byte) interface{} {
@@ -1658,31 +1668,8 @@ func extractEmbeddingAnswer(body []byte) interface{} {
 		arrLen, dim, promptTokens, totalTokens)
 }
 
-// extractRerankQuestion 从 Rerank 请求中提取 query 和 documents 组合成 question。
-// 格式: "query: <query>\ndocuments: <N> items\n[0] <doc0>\n[1] <doc1> ..."
-// maxRerankQuestionBytes rerank question 最大字节数（仅在 enable_log_truncate=true 时生效）
-const maxRerankQuestionBytes = 3 * 1024
-
-// answerExtractLimit 返回 answer 提取阶段的截断字节数。
-// 未开启 enable_log_truncate 时返回 0（不截断）；开启时使用内置安全值 maxStreamingAnswerBytes。
-func (config *AIStatisticsConfig) answerExtractLimit() int {
-	if !config.enableLogTruncate {
-		return 0
-	}
-	return maxStreamingAnswerBytes
-}
-
-// rerankQuestionLimit 返回 rerank question 提取阶段的截断字节数。
-// 未开启 enable_log_truncate 时返回 0（不截断）；开启时使用内置安全值 maxRerankQuestionBytes。
-func (config *AIStatisticsConfig) rerankQuestionLimit() int {
-	if !config.enableLogTruncate {
-		return 0
-	}
-	return maxRerankQuestionBytes
-}
-
-// maxBytes <= 0 表示不截断
-func extractRerankQuestion(body []byte, maxBytes int) interface{} {
+// extractRerankQuestion 从 Rerank 请求中提取完整 query 和 documents。
+func extractRerankQuestion(body []byte) interface{} {
 	query := gjson.GetBytes(body, QuestionPathRerank)
 	if !query.Exists() || query.String() == "" {
 		return nil
@@ -1704,23 +1691,7 @@ func extractRerankQuestion(body []byte, maxBytes int) interface{} {
 		}
 	}
 
-	result := buf.String()
-	// 对超长 rerank question 做截断，保留 query 和文档数量信息；maxBytes <= 0 时不截断
-	if maxBytes > 0 && len(result) > maxBytes {
-		origLen := len(result)
-		// 保留 query 部分，截断 documents
-		queryStr := query.String()
-		truncated := fmt.Sprintf("query: %s\ndocuments: %d items\n[... %d bytes truncated ...]",
-			queryStr, docCount, origLen-maxBytes)
-		if len(truncated) > maxBytes {
-			// 如果 query 本身超长，直接前缀截断
-			truncated = truncated[:maxBytes] + "..."
-		}
-		log.Infof("[AI-STAT-DEBUG] extractRerankQuestion truncated: %d -> %d", origLen, len(truncated))
-		return truncated
-	}
-
-	return result
+	return buf.String()
 }
 
 // StreamingMessageBuffer 用于流式响应中聚合 content 和 tool_calls。
@@ -1733,8 +1704,7 @@ type StreamingMessageBuffer struct {
 
 // extractOpenAIMessage 从非流式响应的 choices.0.message 中提取完整内容，
 // 始终返回固定格式 JSON 字符串，包含 content / function_call / tool_calls / reasoning。
-// maxAnswerBytes <= 0 表示不截断
-func extractOpenAIMessage(body []byte, maxAnswerBytes int) interface{} {
+func extractOpenAIMessage(body []byte) interface{} {
 	message := gjson.GetBytes(body, AnswerPathOpenAIMessage)
 	if !message.Exists() {
 		return nil
@@ -1746,10 +1716,6 @@ func extractOpenAIMessage(body []byte, maxAnswerBytes int) interface{} {
 
 	toolCalls := message.Get("tool_calls")
 	funcCall := message.Get("function_call")
-
-	// 对 content 和 reasoning 做截断，确保 JSON 不超过限制
-	content, reasoning = truncateStreamingContent(content, reasoning, maxAnswerBytes)
-	log.Infof("[AI-STAT-DEBUG] extractOpenAIMessage: after truncate content=%d, reasoning=%d", len(content), len(reasoning))
 
 	result := map[string]interface{}{
 		"content":       content,
@@ -1779,58 +1745,7 @@ func extractOpenAIMessage(body []byte, maxAnswerBytes int) interface{} {
 
 // extractStreamingMessage 从流式响应的聚合 buffer 中提取 content + tool_calls + reasoning + function_call，
 // 始终返回固定格式 JSON 字符串，空值给默认值。
-// maxStreamingAnswerBytes 流式 answer 的最大字节数（仅在 enable_log_truncate=true 时生效）
-const maxStreamingAnswerBytes = 4 * 1024
-
-// truncateStreamingContent 对流式 answer 的 content 和 reasoning 做截断，
-// 确保最终 JSON 不超过 maxBytes。优先截断 content，其次 reasoning。maxBytes <= 0 时不截断。
-func truncateStreamingContent(content, reasoning string, maxBytes int) (string, string) {
-	// maxBytes <= 0 表示不截断
-	if maxBytes <= 0 {
-		return content, reasoning
-	}
-	// JSON 结构固定开销估算: {"content":"","reasoning":"","tool_calls":[],"function_call":""} 约 60 bytes
-	const jsonOverhead = 80
-	available := maxBytes - jsonOverhead
-	if available < 200 {
-		available = 200
-	}
-
-	contentLen := len(content)
-	reasoningLen := len(reasoning)
-	total := contentLen + reasoningLen
-
-	if total <= available {
-		return content, reasoning
-	}
-
-	// 优先保留 reasoning（通常较短且重要），按比例分配
-	// 让 reasoning 最多占可用空间的 30%
-	maxReasoning := available * 3 / 10
-	if reasoningLen > maxReasoning {
-		reasoning = reasoning[:maxReasoning] + "..."
-		reasoningLen = len(reasoning)
-	}
-
-	// content 占用剩余空间
-	contentAvailable := available - reasoningLen
-	if contentLen > contentAvailable {
-		if contentAvailable > 100 {
-			// 两端保留、中间截断，保留上下文
-			half := contentAvailable / 2
-			content = content[:half] + "..." + strconv.Itoa(contentLen-contentAvailable) + "B>" + content[contentLen-half:]
-		} else {
-			content = content[:contentAvailable] + "..."
-		}
-	}
-
-	log.Infof("[AI-STAT-DEBUG] truncateStreamingContent: content %d->%d, reasoning %d->%d, max=%d",
-		contentLen, len(content), len(reasoning), len(reasoning), maxBytes)
-	return content, reasoning
-}
-
-// maxAnswerBytes <= 0 表示不截断
-func extractStreamingMessage(ctx wrapper.HttpContext, data []byte, rule string, maxAnswerBytes int) interface{} {
+func extractStreamingMessage(ctx wrapper.HttpContext, data []byte, rule string) interface{} {
 	// 1. 提取 content（累积所有 chunk 的 delta.content，可能超长）
 	content := extractStreamingBodyByJsonPath(data, AnswerPathOpenAIStreaming, rule)
 	contentStr := ""
@@ -1870,9 +1785,7 @@ func extractStreamingMessage(ctx wrapper.HttpContext, data []byte, rule string, 
 		log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: tool_calls from context buffer, count=%d", len(toolCalls))
 	}
 
-	// 5. 截断 content 和 reasoning，确保 JSON 不超过限制
-	contentStr, reasoningStr = truncateStreamingContent(contentStr, reasoningStr, maxAnswerBytes)
-	log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: after truncate content=%d reasoning=%d",
+	log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: final content=%d reasoning=%d",
 		len(contentStr), len(reasoningStr))
 
 	result := map[string]interface{}{
@@ -1962,16 +1875,10 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			if value := gjson.GetBytes(body, QuestionPathEmbedding).Value(); value != nil && value != "" {
 				strValue := fmt.Sprint(value)
 				log.Infof("[AI-STAT-DEBUG] question extracted from QuestionPathEmbedding, type=%T raw len=%d", value, len(strValue))
-				// 如果 input 是数组，可能包含大量文本，需要截断
-				if config.valueLengthLimit > 0 && len(strValue) > config.valueLengthLimit {
-					origLen := len(strValue)
-					strValue = strValue[:config.valueLengthLimit] + "..."
-					log.Infof("[AI-STAT-DEBUG] embedding question truncated: %d -> %d", origLen, len(strValue))
-				}
 				return strValue
 			}
 			// Rerank 模型: 组合 query + documents
-			if value := extractRerankQuestion(body, config.rerankQuestionLimit()); value != nil && value != "" {
+			if value := extractRerankQuestion(body); value != nil && value != "" {
 				log.Infof("[AI-STAT-DEBUG] question extracted from extractRerankQuestion, type=%T len=%d", value, len(fmt.Sprint(value)))
 				return value
 			}
@@ -1981,18 +1888,36 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 		if source == RequestBody {
 			if value := gjson.GetBytes(body, SystemPathClaude).Value(); value != nil && value != "" {
 				strValue := fmt.Sprint(value)
-				if config.valueLengthLimit > 0 && len(strValue) > config.valueLengthLimit {
-					origLen := len(strValue)
-					strValue = strValue[:config.valueLengthLimit] + "..."
-					log.Infof("[AI-STAT-DEBUG] system truncated: %d -> %d", origLen, len(strValue))
-				}
 				return strValue
 			}
 		}
-	case BuiltinAnswerKey, SeparateAnswerKey:
+	case SeparateAnswerKey:
+		// 独立 ai-answer 始终只包含具体回复内容，不包装 content/reasoning/tool_calls/function_call。
+		if source == ResponseStreamingBody {
+			if value := extractStreamingBodyByJsonPath(body, AnswerPathOpenAIStreaming, rule); value != nil && value != "" {
+				return value
+			}
+			if value := extractStreamingBodyByJsonPath(body, AnswerPathClaudeStreaming, rule); value != nil && value != "" {
+				return value
+			}
+		} else if source == ResponseBody {
+			if value := gjson.GetBytes(body, AnswerPathOpenAINonStreaming).Value(); value != nil && value != "" {
+				return value
+			}
+			if value := gjson.GetBytes(body, AnswerPathClaudeNonStreaming).Value(); value != nil && value != "" {
+				return value
+			}
+			if value := extractEmbeddingAnswer(body); value != nil && value != "" {
+				return value
+			}
+			if value := gjson.GetBytes(body, AnswerPathRerank).Value(); value != nil && value != "" {
+				return value
+			}
+		}
+	case BuiltinAnswerKey:
 		if source == ResponseStreamingBody {
 			// 优先提取 content + tool_calls 合并（工具调用场景）
-			if value := extractStreamingMessage(ctx, body, rule, config.answerExtractLimit()); value != nil && value != "" {
+			if value := extractStreamingMessage(ctx, body, rule); value != nil && value != "" {
 				log.Infof("[AI-STAT-DEBUG] answer extracted from streaming message, type=%T len=%d", value, len(fmt.Sprint(value)))
 				return value
 			}
@@ -2000,10 +1925,6 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			if value := extractStreamingBodyByJsonPath(body, AnswerPathOpenAIStreaming, rule); value != nil && value != "" {
 				contentStr := fmt.Sprint(value)
 				log.Infof("[AI-STAT-DEBUG] answer extracted from OpenAI streaming content, raw len=%d", len(contentStr))
-				if answerLimit := config.answerExtractLimit(); answerLimit > 0 && len(contentStr) > answerLimit {
-					contentStr, _ = truncateStreamingContent(contentStr, "", answerLimit)
-					log.Infof("[AI-STAT-DEBUG] answer OpenAI streaming truncated: %d", len(contentStr))
-				}
 				answerMap := map[string]interface{}{
 					"content":       contentStr,
 					"reasoning":     "",
@@ -2016,10 +1937,6 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			if value := extractStreamingBodyByJsonPath(body, AnswerPathClaudeStreaming, rule); value != nil && value != "" {
 				contentStr := fmt.Sprint(value)
 				log.Infof("[AI-STAT-DEBUG] answer extracted from Claude streaming, raw len=%d", len(contentStr))
-				if answerLimit := config.answerExtractLimit(); answerLimit > 0 && len(contentStr) > answerLimit {
-					contentStr, _ = truncateStreamingContent(contentStr, "", answerLimit)
-					log.Infof("[AI-STAT-DEBUG] answer Claude streaming truncated: %d", len(contentStr))
-				}
 				answerMap := map[string]interface{}{
 					"content":       contentStr,
 					"reasoning":     "",
@@ -2031,19 +1948,15 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			}
 		} else if source == ResponseBody {
 			// 优先从完整 message 中提取（工具调用场景：content + tool_calls + reasoning）
-			if value := extractOpenAIMessage(body, config.answerExtractLimit()); value != nil && value != "" {
+			if value := extractOpenAIMessage(body); value != nil && value != "" {
 				log.Infof("[AI-STAT-DEBUG] answer extracted from OpenAI message, type=%T len=%d", value, len(fmt.Sprint(value)))
 				return value
 			}
-			// 兜底：只提取 content，需要截断避免超长
+			// 兜底：只提取完整 content。
 			if value := gjson.GetBytes(body, AnswerPathOpenAINonStreaming).Value(); value != nil && value != "" {
 				contentStr := fmt.Sprint(value)
 				log.Infof("[AI-STAT-DEBUG] answer extracted from OpenAI content fallback, raw len=%d", len(contentStr))
 				// 对超长 content 截断并包装为固定格式 JSON
-				if answerLimit := config.answerExtractLimit(); answerLimit > 0 && len(contentStr) > answerLimit {
-					contentStr, _ = truncateStreamingContent(contentStr, "", answerLimit)
-					log.Infof("[AI-STAT-DEBUG] answer content fallback truncated: %d", len(contentStr))
-				}
 				answerMap := map[string]interface{}{
 					"content":       contentStr,
 					"reasoning":     "",
@@ -2056,10 +1969,6 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			if value := gjson.GetBytes(body, AnswerPathClaudeNonStreaming).Value(); value != nil && value != "" {
 				contentStr := fmt.Sprint(value)
 				log.Infof("[AI-STAT-DEBUG] answer extracted from Claude non-streaming, raw len=%d", len(contentStr))
-				if answerLimit := config.answerExtractLimit(); answerLimit > 0 && len(contentStr) > answerLimit {
-					contentStr, _ = truncateStreamingContent(contentStr, "", answerLimit)
-					log.Infof("[AI-STAT-DEBUG] answer Claude fallback truncated: %d", len(contentStr))
-				}
 				answerMap := map[string]interface{}{
 					"content":       contentStr,
 					"reasoning":     "",
@@ -2075,16 +1984,10 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 				return value
 			}
 
-			// Rerank 模型: results 字段，可能包含大量文档，需要截断
+			// Rerank 模型：保留完整 results 字段。
 			if value := gjson.GetBytes(body, AnswerPathRerank).Value(); value != nil && value != "" {
 				resultStr := fmt.Sprint(value)
 				log.Infof("[AI-STAT-DEBUG] answer extracted from Rerank, type=%T raw len=%d", value, len(resultStr))
-				if answerLimit := config.answerExtractLimit(); answerLimit > 0 && len(resultStr) > answerLimit {
-					// 对 rerank results 做截断，保留前后各一半
-					half := answerLimit / 2
-					resultStr = resultStr[:half] + "..." + strconv.Itoa(len(resultStr)-answerLimit) + "B>" + resultStr[len(resultStr)-half:]
-					log.Infof("[AI-STAT-DEBUG] answer Rerank truncated: %d", len(resultStr))
-				}
 				return resultStr
 			}
 			log.Infof("[AI-STAT-DEBUG] answer: all extraction paths failed for source=%s", source)
@@ -2325,7 +2228,59 @@ func setSpanAttribute(key string, value interface{}) {
 	}
 }
 
-func writeMetric(ctx wrapper.HttpContext, config AIStatisticsConfig) {
+// isErrorResponse checks whether the LLM response indicates an error.
+// Detects errors by:
+//  1. Response body contains non-null "error" field at root level (OpenAI/Anthropic format).
+//     Handles both raw JSON and SSE "data: " prefixed chunks, including multi-event
+//     streaming buffers.
+//  2. HTTP status code >= 400 as fallback when body is empty.
+//
+// Note: some providers (e.g. Anthropic streaming responses) emit {"error":""}
+// even on success; an empty-string error is treated as not-an-error to avoid
+// false positives.
+func isErrorResponse(body []byte) bool {
+	if len(body) > 0 {
+		// SSE chunks are prefixed with "data: "; accumulated buffers contain
+		// multiple SSE events separated by \n\n. Split and check each event.
+		trimmed := bytes.TrimSpace(body)
+		if bytes.HasPrefix(trimmed, []byte("data: ")) {
+			for _, event := range bytes.Split(trimmed, []byte("\n\n")) {
+				jsonBody := bytes.TrimSpace(event)
+				if bytes.HasPrefix(jsonBody, []byte("data: ")) {
+					jsonBody = jsonBody[len("data: "):]
+				}
+				if hasErrorField(jsonBody) {
+					return true
+				}
+			}
+			return false
+		}
+		return hasErrorField(body)
+	}
+	// Fallback: check HTTP status code for errors with empty body (connection reset, timeout, etc.)
+	if len(body) == 0 {
+		if statusCode, err := proxywasm.GetHttpResponseHeader(":status"); err == nil {
+			if code, err := strconv.Atoi(statusCode); err == nil && code >= 400 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasErrorField checks whether a JSON body contains a non-null, non-empty-string "error" field.
+func hasErrorField(jsonBody []byte) bool {
+	errorVal := gjson.GetBytes(jsonBody, "error")
+	if errorVal.Exists() && errorVal.Value() != nil {
+		if errorVal.Type == gjson.String && errorVal.String() == "" {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func writeMetric(ctx wrapper.HttpContext, config AIStatisticsConfig, body []byte) {
 	var ok bool
 	var route, cluster, model string
 	// Read consumer from context (backed up in request phase).
@@ -2350,6 +2305,32 @@ func writeMetric(ctx wrapper.HttpContext, config AIStatisticsConfig) {
 		return
 	}
 
+	modelStr := "-"
+	if m := ctx.GetUserAttribute(tokenusage.CtxKeyModel); m != nil {
+		if ms, ok := m.(string); ok && ms != "" {
+			modelStr = ms
+		}
+	}
+	if modelStr == "-" {
+		if rm, ok := ctx.GetContext(tokenusage.CtxKeyRequestModel).(string); ok && rm != "" {
+			modelStr = rm
+		}
+	}
+	sourceIP := "unknown"
+	sourceIPByAttribute, ok := ctx.GetUserAttribute(SourceIP).(string)
+	if !ok {
+		log.Warnf("attribute 'sourceIP' does not exist or is not a string")
+	} else {
+		sourceIP = sourceIPByAttribute
+		log.Debugf("sourceIP is %v", sourceIP)
+	}
+
+	// 失败计数不依赖 usage；即使 disable_openai_usage=true 也必须记录。
+	// 保留当前定制的 Source IP 标签和 Redis 写入路径。
+	if isErrorResponse(body) || ctx.GetBoolContext("hasStreamError", false) {
+		config.incrementCounter(generateMetricName(route, cluster, modelStr, consumer, sourceIP, LLMFailureCount), 1)
+	}
+
 	if config.disableOpenaiUsage {
 		return
 	}
@@ -2362,14 +2343,6 @@ func writeMetric(ctx wrapper.HttpContext, config AIStatisticsConfig) {
 	if !ok {
 		log.Info("Model type assert failed, skip metric record")
 		return
-	}
-	sourceIP := "unknown"
-	sourceIPByAttribute, ok := ctx.GetUserAttribute(SourceIP).(string)
-	if !ok {
-		log.Warnf("attribute 'sourceIP' does not exist or is not a string")
-	} else {
-		sourceIP = sourceIPByAttribute
-		log.Debugf("sourceIP is %v", sourceIP)
 	}
 
 	if inputToken, ok := convertToUInt(ctx.GetUserAttribute(tokenusage.CtxKeyInputToken)); ok {
@@ -2831,60 +2804,25 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 		log.Infof("[AI-STAT-DEBUG] collectAIAttr: skipping reasoning/tool_calls/function_call (merged into answer)")
 	}
 
-	log.Infof("[AI-STAT-DEBUG] before summarize: maxAttributeBytes=%d", config.maxAttributeBytes)
-	for key, val := range aiLog {
-		origLen := len(fmt.Sprint(val))
-		switch key {
-		case "messages":
-			aiLog[key] = summarizeMessages(val, config.maxAttributeBytes)
-		case "question", "reasoning", "tool_calls", "function_call":
-			aiLog[key] = summarizeAttribute(key, val, config.maxAttributeBytes)
-		default:
-			// 对其他可能包含多模态内容的字段，超长后才替换占位符
-			if str, ok := val.(string); ok && config.maxAttributeBytes > 0 && len(str) > config.maxAttributeBytes {
-				replaced := replaceMultimediaWithPlaceholders(str)
-				if replaced != str {
-					aiLog[key] = replaced
-					log.Debugf("[buildAILogRecord] replaced multimedia in %s: %d -> %d bytes", key, len(str), len(replaced))
-				}
-			}
-		}
-		newLen := len(fmt.Sprint(aiLog[key]))
-		if origLen != newLen {
-			log.Infof("[AI-STAT-DEBUG] summarize: key=%s %d->%d bytes", key, origLen, newLen)
-		}
-	}
-
-	// 默认模式构建复合 answer 对象；独立 ai-answer 模式下禁止再向 ai_log 写入 answer。
+	// 默认模式构建完整复合 answer 对象；独立 ai-answer 模式下禁止再向 ai_log 写入 answer。
 	if !separateAnswer {
 		if v := ctx.GetUserAttribute("answer"); v != nil {
 			if jsonStr, ok := v.(string); ok && strings.HasPrefix(jsonStr, "{") {
 				var answerMap map[string]interface{}
 				if err := json.Unmarshal([]byte(jsonStr), &answerMap); err == nil {
-					// 对 content 和 reasoning 做超长截断
-					// 使用更严格的限制：maxAttributeBytes 的 80%，留余量给 JSON 结构
-					contentLimit := config.maxAttributeBytes * 4 / 10   // content 最多 40%
-					reasoningLimit := config.maxAttributeBytes * 3 / 10 // reasoning 最多 30%
-					if content, ok := answerMap["content"].(string); ok {
-						answerMap["content"] = summarizeAttribute("answer", content, contentLimit)
-					}
-					if reasoning, ok := answerMap["reasoning"].(string); ok {
-						answerMap["reasoning"] = summarizeAttribute("reasoning", reasoning, reasoningLimit)
-					}
 					if newJSON, err := json.Marshal(answerMap); err == nil {
 						aiLog["answer"] = string(newJSON)
-						log.Infof("[AI-STAT-DEBUG] buildAILogRecord answer JSON: len=%d max=%d", len(newJSON), config.maxAttributeBytes)
+						log.Infof("[AI-STAT-DEBUG] buildAILogRecord answer JSON: len=%d", len(newJSON))
 					} else {
 						aiLog["answer"] = jsonStr
 					}
 				} else {
-					aiLog["answer"] = summarizeAttribute("answer", jsonStr, config.maxAttributeBytes)
+					aiLog["answer"] = jsonStr
 				}
 			} else {
-				// 非 JSON 字符串，包装为固定格式
-				content := fmt.Sprint(v)
+				// 非 JSON 字符串，包装为固定格式，保留完整内容。
 				answerMap := map[string]interface{}{
-					"content":       summarizeAttribute("answer", content, config.maxAttributeBytes*4/10),
+					"content":       fmt.Sprint(v),
 					"function_call": "",
 					"tool_calls":    []interface{}{},
 					"reasoning":     "",
@@ -2894,7 +2832,7 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 				log.Infof("[AI-STAT-DEBUG] buildAILogRecord answer non-JSON: len=%d", len(newJSON))
 			}
 		} else {
-			// 无 answer，生成空对象
+			// 无 answer，生成空对象。
 			emptyAnswer := map[string]interface{}{
 				"content":       "",
 				"function_call": "",
@@ -2916,351 +2854,10 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 
 	record.AILog = aiLog
 
-	// 记录 enforceSizeCap 前后的总大小
-	beforeBytes, _ := json.Marshal(record)
-	log.Infof("[AI-STAT-DEBUG] enforceSizeCap BEFORE: record=%d bytes maxLogBodyBytes=%d", len(beforeBytes), config.maxLogBodyBytes)
-	enforceSizeCap(record, config.maxLogBodyBytes)
-
-	afterBytes, _ := json.Marshal(record)
-	log.Infof("[AI-STAT-DEBUG] enforceSizeCap AFTER: record=%d bytes", len(afterBytes))
-
 	writeRawAILogToFilterState(record.AILog)
 	writeTopLevelFields(record)
 
 	return record
-}
-
-// dataURIPattern 匹配 data URI 格式的多媒体内容（OpenAI 等标准格式）
-// 例如: data:image/jpeg;base64,/9j/4AAQ... 或 data:video/mp4;base64,...
-var dataURIPattern = regexp.MustCompile(`(?i)data:([a-z]+)/[a-z0-9+-]+;base64,[A-Za-z0-9+/]{100,}={0,2}`)
-
-// jsonBase64Pattern 匹配 JSON 中带引号的纯 base64 长字符串
-var jsonBase64Pattern = regexp.MustCompile(`(?i)["']([A-Za-z0-9+/]{800,}={0,2})["']`)
-
-// standaloneBase64Pattern 匹配 Go fmt 输出、Anthropic 格式等非 data URI 的独立 base64 串，
-// 前后必须是分隔符（空白、标点、map key 等），避免误匹配普通长单词。
-// Anthropic 格式: source:map[type:base64 media_type:image/jpeg data:AAAA...]
-var standaloneBase64Pattern = regexp.MustCompile(`(?i)\b(data:)([A-Za-z0-9+/]{500,}={0,2})\b`)
-
-// replaceMultimediaWithPlaceholders 将多模态 base64 内容替换为短占位符，
-// 最大化保留文字内容。image/video/audio 分别替换为 [image]/[video]/[audio]，
-// 其他类型替换为 [file] 或 [base64 data]。
-func replaceMultimediaWithPlaceholders(str string) string {
-	// 1. 替换 data URI 格式的多媒体内容（OpenAI 标准格式）
-	str = dataURIPattern.ReplaceAllStringFunc(str, func(match string) string {
-		parts := strings.SplitN(match, ":", 2)
-		if len(parts) < 2 {
-			return "[media]"
-		}
-		mediaPart := strings.SplitN(parts[1], ";", 2)[0]
-		mediaType := strings.SplitN(mediaPart, "/", 2)[0]
-		switch strings.ToLower(mediaType) {
-		case "image":
-			return "[image]"
-		case "video":
-			return "[video]"
-		case "audio":
-			return "[audio]"
-		default:
-			return "[file]"
-		}
-	})
-
-	// 2. 替换 JSON 中带引号的纯 base64 长字符串
-	str = jsonBase64Pattern.ReplaceAllStringFunc(str, func(match string) string {
-		return `"[base64 data]"`
-	})
-
-	// 3. 替换 Anthropic / Go fmt 等非 data URI 的独立 base64 串，
-	// 保留 "data:" 前缀，替换 base64 内容为占位符。
-	str = standaloneBase64Pattern.ReplaceAllStringFunc(str, func(match string) string {
-		return "data:[base64 data]"
-	})
-
-	return str
-}
-
-func summarizeAttribute(key string, value interface{}, maxBytes int) interface{} {
-	str := fmt.Sprint(value)
-	log.Infof("[AI-STAT-DEBUG] summarizeAttribute START: key=%s len=%d maxBytes=%d", key, len(str), maxBytes)
-
-	// maxBytes <= 0 表示不截断，保留原始完整内容
-	if maxBytes <= 0 {
-		return str
-	}
-
-	// 如果不超过限制，保留原始内容
-	if len(str) <= maxBytes {
-		log.Infof("[AI-STAT-DEBUG] summarizeAttribute SKIP: key=%s %d<=%d", key, len(str), maxBytes)
-		return str
-	}
-
-	// 超长：先将多模态内容替换为短占位符，腾出空间保留文字
-	str = replaceMultimediaWithPlaceholders(str)
-	log.Infof("[AI-STAT-DEBUG] summarizeAttribute AFTER replaceMM: key=%s len=%d", key, len(str))
-
-	// 替换后仍超长，再截断
-	if len(str) <= maxBytes {
-		log.Infof("[AI-STAT-DEBUG] summarizeAttribute RETURN replaced: key=%s %d<=%d", key, len(str), maxBytes)
-		return str
-	}
-
-	var truncated string
-	if isQuestionAttributeKey(key) {
-		// question 优先删除多模态占位符，尽量保留完整 text
-		cleaned := cleanMultimediaResiduals(str)
-		log.Infof("[AI-STAT-DEBUG] summarizeAttribute AFTER cleanMM: key=%s len=%d", key, len(cleaned))
-		if len(cleaned) <= maxBytes {
-			return cleaned
-		}
-		truncated = cleaned[:maxBytes] + "..."
-	} else {
-		// 其他字段（answer / reasoning 等）保持现状：两端保留、中间截断（保留上下文）
-		truncated = str[:maxBytes/2] + "..." + strconv.Itoa(len(str)-maxBytes) + "B>" + str[len(str)-maxBytes/2:]
-	}
-	log.Infof("[AI-STAT-DEBUG] summarizeAttribute TRUNCATED: key=%s %d->%d", key, len(str), len(truncated))
-	return truncated
-}
-
-func summarizeMessages(value interface{}, maxBytes int) interface{} {
-	str := fmt.Sprint(value)
-	log.Infof("[AI-STAT-DEBUG] summarizeMessages START: len=%d maxBytes=%d", len(str), maxBytes)
-
-	// maxBytes <= 0 表示不截断，保留原始完整内容
-	if maxBytes <= 0 {
-		return str
-	}
-
-	// 如果不超过限制，保留原始内容
-	if len(str) <= maxBytes {
-		log.Infof("[AI-STAT-DEBUG] summarizeMessages SKIP: %d<=%d", len(str), maxBytes)
-		return str
-	}
-
-	raw, ok := value.(string)
-	if !ok {
-		return summarizeAttribute("messages", value, maxBytes)
-	}
-	result := gjson.Parse(raw)
-	if !result.IsArray() {
-		return summarizeAttribute("messages", value, maxBytes)
-	}
-	arr := result.Array()
-	arrLen := len(arr)
-	if arrLen <= 4 {
-		return summarizeAttribute("messages", value, maxBytes)
-	}
-	var buf bytes.Buffer
-	buf.WriteString("[")
-	for i := 0; i < 2 && i < arrLen; i++ {
-		if i > 0 {
-			buf.WriteString(",")
-		}
-		// 超长时才替换每条消息中的多模态内容为占位符
-		truncatedMsg := replaceMultimediaWithPlaceholders(arr[i].Raw)
-		buf.WriteString(truncatedMsg)
-	}
-	truncatedCount := arrLen - 4
-	buf.WriteString(fmt.Sprintf(`,"[ ... %d conversation rounds truncated (original %d rounds, %d bytes) ... ]"`, truncatedCount, arrLen, len(str)))
-	for i := arrLen - 2; i < arrLen; i++ {
-		if i >= 0 {
-			buf.WriteString(",")
-			truncatedMsg := replaceMultimediaWithPlaceholders(arr[i].Raw)
-			buf.WriteString(truncatedMsg)
-		}
-	}
-	buf.WriteString("]")
-	return buf.String()
-}
-
-func enforceSizeCap(record *AILogRecord, maxBytes int) {
-	if maxBytes <= 0 || record.AILog == nil {
-		log.Infof("[AI-STAT-DEBUG] enforceSizeCap SKIP: maxBytes=%d aiLogNil=%v", maxBytes, record.AILog == nil)
-		return
-	}
-
-	trial, _ := json.Marshal(record)
-	log.Infof("[AI-STAT-DEBUG] enforceSizeCap START: record=%d bytes maxBytes=%d overLimit=%v", len(trial), maxBytes, len(trial) > maxBytes)
-
-	// ========== Step 1: 日志整体超长时，才将多模态内容替换为短占位符 ==========
-	// 先检查总大小，只有在超过限制后才进行替换，避免不超长时破坏原始内容。
-	if len(trial) > maxBytes {
-		log.Infof("[AI-STAT-DEBUG] enforceSizeCap Step1: total %d > %d, replacing multimedia", len(trial), maxBytes)
-		for key, val := range record.AILog {
-			if str, ok := val.(string); ok && len(str) > 500 {
-				replaced := replaceMultimediaWithPlaceholders(str)
-				if replaced != str {
-					record.AILog[key] = replaced
-					log.Infof("[AI-STAT-DEBUG] enforceSizeCap Step1: replaced %s %d->%d", key, len(str), len(replaced))
-				}
-			}
-		}
-	} else {
-		log.Infof("[AI-STAT-DEBUG] enforceSizeCap Step1 SKIP: total %d <= %d", len(trial), maxBytes)
-	}
-
-	// ========== Step 2: 智能截断 —— 按字段大小排序，从大到小截断 ==========
-	// 收集所有可截断的非关键字段，按大小降序排列
-	type fieldSize struct {
-		key  string
-		size int
-	}
-	var fields []fieldSize
-	for key, val := range record.AILog {
-		if isCriticalField(key) {
-			continue // 关键字段永不截断
-		}
-		size := len(fmt.Sprint(val))
-		if size > 200 { // 只处理大于 200 字节的字段
-			fields = append(fields, fieldSize{key, size})
-		}
-	}
-	// 按大小降序排列
-	for i := 0; i < len(fields); i++ {
-		for j := i + 1; j < len(fields); j++ {
-			if fields[j].size > fields[i].size {
-				fields[i], fields[j] = fields[j], fields[i]
-			}
-		}
-	}
-
-	truncated := []string{}
-	for _, f := range fields {
-		trial, _ := json.Marshal(record)
-		if len(trial) <= maxBytes {
-			break // 已满足限制
-		}
-		val := record.AILog[f.key]
-		str := fmt.Sprint(val)
-		if len(str) <= 200 {
-			continue
-		}
-
-		// 动态计算截断后长度：目标是把当前日志压缩到 maxBytes 的 80%
-		overhead := len(trial) - maxBytes
-		targetLen := len(str) - overhead - 50 // 留 50 字节余量给截断标记
-		if targetLen < 100 {
-			targetLen = 100 // 最少保留 100 字节
-		}
-		if targetLen > len(str) {
-			continue // 不需要截断
-		}
-
-		if f.key == "question" {
-			// question 保留前面固定长度，其余全用省略号代替（不保留尾部字节数统计）
-			record.AILog[f.key] = str[:targetLen] + "..."
-			truncated = append(truncated, f.key)
-			log.Debugf("[enforceSizeCap] truncated %s: %d -> ~%d bytes", f.key, len(str), targetLen)
-
-		} else if f.key == "answer" {
-			// answer 是 JSON 字符串，尝试解析并缩短内部字段
-			smartTruncated := false
-			if jsonStr, ok := record.AILog[f.key].(string); ok {
-				var answerObj map[string]interface{}
-				if err := json.Unmarshal([]byte(jsonStr), &answerObj); err == nil {
-					// 更激进的截断：content 和 reasoning 各自最多保留 targetLen/6
-					maxContent := targetLen / 6
-					maxReasoning := targetLen / 8
-					if content, ok := answerObj["content"].(string); ok && len(content) > maxContent {
-						if maxContent > 50 {
-							answerObj["content"] = content[:maxContent/2] + "..." + strconv.Itoa(len(content)-maxContent) + "B>" + content[len(content)-maxContent/2:]
-						} else {
-							answerObj["content"] = content[:maxContent] + "..."
-						}
-					}
-					if reasoning, ok := answerObj["reasoning"].(string); ok && len(reasoning) > maxReasoning {
-						if maxReasoning > 50 {
-							answerObj["reasoning"] = reasoning[:maxReasoning/2] + "..." + strconv.Itoa(len(reasoning)-maxReasoning) + "B>" + reasoning[len(reasoning)-maxReasoning/2:]
-						} else {
-							answerObj["reasoning"] = reasoning[:maxReasoning] + "..."
-						}
-					}
-					// 强制清空 tool_calls 和 function_call 以节省空间
-					answerObj["tool_calls"] = []interface{}{}
-					answerObj["function_call"] = ""
-					if newJSON, err := json.Marshal(answerObj); err == nil {
-						record.AILog[f.key] = string(newJSON)
-						smartTruncated = true
-						truncated = append(truncated, f.key)
-						log.Debugf("[enforceSizeCap] smart truncated answer JSON: %d -> %d bytes", len(jsonStr), len(newJSON))
-					}
-				}
-			}
-			if !smartTruncated {
-				half := targetLen / 2
-				record.AILog[f.key] = str[:half] +
-					fmt.Sprintf("...%dB>", len(str)-targetLen) +
-					str[len(str)-half:]
-				truncated = append(truncated, f.key)
-				log.Debugf("[enforceSizeCap] truncated %s: %d -> ~%d bytes", f.key, len(str), targetLen)
-			}
-		} else {
-			// 其他字段两端保留、中间截断（保留上下文）
-			half := targetLen / 2
-			record.AILog[f.key] = str[:half] +
-				fmt.Sprintf("...%dB>", len(str)-targetLen) +
-				str[len(str)-half:]
-			truncated = append(truncated, f.key)
-			log.Debugf("[enforceSizeCap] truncated %s: %d -> ~%d bytes", f.key, len(str), targetLen)
-		}
-	}
-
-	// ========== Step 3: 如果仍然超限，删除已截断的字段（最后手段） ==========
-	for _, f := range fields {
-		trial, _ := json.Marshal(record)
-		if len(trial) <= maxBytes {
-			break
-		}
-		if _, exists := record.AILog[f.key]; exists {
-			delete(record.AILog, f.key)
-			log.Debugf("[enforceSizeCap] dropped %s to stay under %dKB", f.key, maxBytes/1024)
-		}
-	}
-
-	// 记录截断操作
-	if len(truncated) > 0 {
-		record.AILog["_truncated_fields"] =
-			fmt.Sprintf("truncated %v under %dKB", truncated, maxBytes/1024)
-	}
-
-	// ========== Step 4: 最终兜底 —— 强制压到上限 ==========
-	for {
-		finalBytes, _ := json.Marshal(record)
-		if len(finalBytes) <= maxBytes {
-			break
-		}
-		log.Warnf("[enforceSizeCap] hard cap: %d > %d bytes", len(finalBytes), maxBytes)
-		// 找到最大的非关键字段并删除
-		maxSize := 0
-		maxKey := ""
-		for key, val := range record.AILog {
-			if isCriticalField(key) {
-				continue
-			}
-			if size := len(fmt.Sprint(val)); size > maxSize {
-				maxSize = size
-				maxKey = key
-			}
-		}
-		if maxKey == "" {
-			break // 没有可删除的字段了
-		}
-		delete(record.AILog, maxKey)
-		log.Warnf("[enforceSizeCap] hard cap dropped: %s", maxKey)
-	}
-}
-
-// isCriticalField 判断字段是否为关键字段（不可删除）
-func isCriticalField(key string) bool {
-	switch key {
-	case "consumer", "model", "input_token", "output_token", "total_token",
-		"llm_service_duration", "llm_first_token_duration",
-		"status_code", "failure_reason", "route_name", "cluster_name",
-		"request_method", "request_path", "source_ip",
-		"is_fallback_route", "_truncated_fields":
-		return true
-	}
-	return false
 }
 
 func convertToUInt(val interface{}) (uint64, bool) {
