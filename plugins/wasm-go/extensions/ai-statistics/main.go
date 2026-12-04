@@ -1453,16 +1453,16 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 			case ResponseHeader:
 				value, _ = proxywasm.GetHttpResponseHeader(attribute.Value)
 			case ResponseStreamingBody:
-				// 内置 answer 维持复合消息格式；独立 ai-answer 只提取具体回复文本。
-				if key == BuiltinAnswerKey && attribute.Value == AnswerPathOpenAIStreaming {
+				// answer 和独立 ai-answer 都承载完整响应详情。
+				if isAnswerAttributeKey(key) && attribute.Value == AnswerPathOpenAIStreaming {
 					log.Infof("[AI-STAT-DEBUG] setAttr answer using extractStreamingMessage")
 					value = extractStreamingMessage(ctx, body, attribute.Rule)
 				} else {
 					value = extractStreamingBodyByJsonPath(body, attribute.Value, attribute.Rule)
 				}
 			case ResponseBody:
-				// 内置 answer 维持复合消息格式；独立 ai-answer 只提取具体回复文本。
-				if key == BuiltinAnswerKey && attribute.Value == AnswerPathOpenAINonStreaming {
+				// answer 和独立 ai-answer 都承载完整响应详情。
+				if isAnswerAttributeKey(key) && attribute.Value == AnswerPathOpenAINonStreaming {
 					log.Infof("[AI-STAT-DEBUG] setAttr answer using extractOpenAIMessage")
 					value = extractOpenAIMessage(body)
 				} else {
@@ -1891,30 +1891,7 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 				return strValue
 			}
 		}
-	case SeparateAnswerKey:
-		// 独立 ai-answer 始终只包含具体回复内容，不包装 content/reasoning/tool_calls/function_call。
-		if source == ResponseStreamingBody {
-			if value := extractStreamingBodyByJsonPath(body, AnswerPathOpenAIStreaming, rule); value != nil && value != "" {
-				return value
-			}
-			if value := extractStreamingBodyByJsonPath(body, AnswerPathClaudeStreaming, rule); value != nil && value != "" {
-				return value
-			}
-		} else if source == ResponseBody {
-			if value := gjson.GetBytes(body, AnswerPathOpenAINonStreaming).Value(); value != nil && value != "" {
-				return value
-			}
-			if value := gjson.GetBytes(body, AnswerPathClaudeNonStreaming).Value(); value != nil && value != "" {
-				return value
-			}
-			if value := extractEmbeddingAnswer(body); value != nil && value != "" {
-				return value
-			}
-			if value := gjson.GetBytes(body, AnswerPathRerank).Value(); value != nil && value != "" {
-				return value
-			}
-		}
-	case BuiltinAnswerKey:
+	case BuiltinAnswerKey, SeparateAnswerKey:
 		if source == ResponseStreamingBody {
 			// 优先提取 content + tool_calls 合并（工具调用场景）
 			if value := extractStreamingMessage(ctx, body, rule); value != nil && value != "" {
@@ -1993,15 +1970,11 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			log.Infof("[AI-STAT-DEBUG] answer: all extraction paths failed for source=%s", source)
 		}
 	case BuiltinToolCallsKey:
+		if config.hasSeparateAnswer() {
+			// tool_calls 已由独立 ai-answer 承载，不再生成平级属性。
+			return nil
+		}
 		if source == ResponseStreamingBody {
-			// answer 独立输出时，ai_log 不再包含 answer，必须保留平级 tool_calls。
-			if config.hasSeparateAnswer() {
-				if buffer, ok := ctx.GetContext(CtxStreamingToolCallsBuffer).(*StreamingToolCallsBuffer); ok {
-					if toolCalls := getToolCallsFromBuffer(buffer); len(toolCalls) > 0 {
-						return toolCalls
-					}
-				}
-			}
 			// 默认模式维持原行为：tool_calls 合并到 answer，避免重复。
 			return nil
 		} else if source == ResponseBody {
@@ -2010,13 +1983,11 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			}
 		}
 	case BuiltinReasoningKey:
+		if config.hasSeparateAnswer() {
+			// reasoning 已由独立 ai-answer 承载，不再生成平级属性。
+			return nil
+		}
 		if source == ResponseStreamingBody {
-			// answer 独立输出时，从流式缓存恢复平级 reasoning，避免其随 answer 一起从 ai_log 消失。
-			if config.hasSeparateAnswer() {
-				if reasoning, ok := ctx.GetContext(CtxStreamingReasoning).(string); ok && reasoning != "" {
-					return reasoning
-				}
-			}
 			// 默认模式维持原行为：reasoning 合并到 answer，避免重复。
 			return nil
 		} else if source == ResponseBody {
@@ -2036,12 +2007,11 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			}
 		}
 	case BuiltinFunctionCallKey:
+		if config.hasSeparateAnswer() {
+			// function_call 已由独立 ai-answer 承载，不再生成平级属性。
+			return nil
+		}
 		if source == ResponseStreamingBody {
-			if config.hasSeparateAnswer() {
-				if functionCall, ok := ctx.GetContext(CtxStreamingFuncCallData).(string); ok && functionCall != "" {
-					return functionCall
-				}
-			}
 			// 默认模式维持原行为：function_call 合并到 answer，避免重复。
 			return nil
 		} else if source == ResponseBody {
@@ -2782,10 +2752,7 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 	}
 	collectAIAttr("system")
 	if separateAnswer {
-		// answer 独立输出后，其余响应信息必须作为平级属性继续留在 ai_log。
-		collectAIAttr(BuiltinReasoningKey)
-		collectAIAttr(BuiltinToolCallsKey)
-		collectAIAttr(BuiltinFunctionCallKey)
+		// 响应详情统一放入独立 ai-answer，ai_log 仅保留统计及其他轻量属性。
 		delete(aiLog, BuiltinAnswerKey)
 		delete(aiLog, SeparateAnswerKey)
 	}
@@ -2844,13 +2811,12 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 		}
 	}
 
-	if !separateAnswer {
-		// 仅默认模式删除冗余字段；answer 独立输出时，这些字段是 ai_log 中保留响应详情的唯一位置。
-		delete(aiLog, BuiltinReasoningKey)
-		delete(aiLog, BuiltinToolCallsKey)
-		delete(aiLog, BuiltinFunctionCallKey)
-		log.Infof("[AI-STAT-DEBUG] removed redundant fields from aiLog: reasoning, tool_calls, function_call")
-	}
+	// 无论 answer 是否独立输出，响应详情都只保留在 answer／ai-answer 中，
+	// 避免 reasoning、tool_calls、function_call 在 ai_log 中重复占用空间。
+	delete(aiLog, BuiltinReasoningKey)
+	delete(aiLog, BuiltinToolCallsKey)
+	delete(aiLog, BuiltinFunctionCallKey)
+	log.Infof("[AI-STAT-DEBUG] removed response details from aiLog: reasoning, tool_calls, function_call")
 
 	record.AILog = aiLog
 
