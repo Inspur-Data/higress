@@ -940,23 +940,29 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config AIStatisticsConfig) ty
 		ctx.SetContext(RequestPath, requestPath)
 	}
 	consumer := getConsumerFromRequest()
-	if consumer != "" {
-		// Store consumer in Envoy property (filter state) for reliable cross-phase access.
-		if err := proxywasm.SetProperty([]string{"ai_statistics_consumer"}, []byte(consumer)); err != nil {
-			log.Warnf("[AI-STATISTICS-DEBUG] failed to set consumer property: %v", err)
-		} else {
-			log.Infof("[AI-STATISTICS-DEBUG] consumer stored in property: %s", consumer)
-		}
-		// Backup to context for writeMetric (property may have issues with repeated reads)
-		ctx.SetContext(CtxConsumerValue, consumer)
-		log.Infof("[AI-STATISTICS-DEBUG] consumer backed up to context: %s", consumer)
-		// Pre-build ai_log with consumer in request phase so 500/error scenarios
-		// still have ai_log data even if response-phase GetProperty fails
-		appendToAILogFilterState(map[string]interface{}{"consumer": consumer})
-		log.Infof("[AI-STATISTICS-DEBUG] consumer pre-written to ai_log filter state")
-	} else {
-		log.Infof("[AI-STATISTICS-DEBUG] consumer not found in %s or Authorization header", ConsumerKey)
+	if consumer == "" {
+		consumer = "none"
+		log.Infof("[AI-STATISTICS-DEBUG] consumer not found in %s or Authorization header, using none", ConsumerKey)
 	}
+
+	// Keep all consumer output channels synchronized from the request phase:
+	// request context, user attributes (used by WriteUserAttributeToLogWithKey),
+	// Envoy property, and the incrementally built wasm.ai_log filter state.
+	ctx.SetContext(CtxConsumerValue, consumer)
+	ctx.SetUserAttribute("consumer", consumer)
+	log.Infof("[AI-STATISTICS-DEBUG] consumer backed up to context and user attributes: %s", consumer)
+
+	// Store consumer in Envoy property (filter state) for reliable cross-phase access.
+	if err := proxywasm.SetProperty([]string{"ai_statistics_consumer"}, []byte(consumer)); err != nil {
+		log.Warnf("[AI-STATISTICS-DEBUG] failed to set consumer property: %v", err)
+	} else {
+		log.Infof("[AI-STATISTICS-DEBUG] consumer stored in property: %s", consumer)
+	}
+
+	// Pre-build ai_log with consumer in request phase so 500/error scenarios
+	// still have ai_log data even if response-phase GetProperty fails.
+	appendToAILogFilterState(map[string]interface{}{"consumer": consumer})
+	log.Infof("[AI-STATISTICS-DEBUG] consumer pre-written to ai_log filter state")
 
 	// Extract model from URL path in request phase (for APIs where model is in path).
 	// This ensures model is available even if onHttpRequestBody is not executed
@@ -1498,6 +1504,16 @@ func setAttributeBySource(ctx wrapper.HttpContext, config AIStatisticsConfig, so
 				}
 			default:
 			}
+		}
+
+		// The consumer request-header attribute is commonly configured as
+		// x-mse-consumer. When key-auth is bypassed, that header is absent even
+		// though getConsumerFromRequest may already have recovered a Bearer token.
+		// Reuse the request-phase value instead of overwriting it with an empty
+		// string when the generic RequestHeader attributes are processed below.
+		if key == "consumer" && source == RequestHeader && (value == nil || value == "") {
+			value = ctx.GetStringContext(CtxConsumerValue, "none")
+			log.Debugf("[AI-STATISTICS-DEBUG] consumer request header is empty, using request-phase value: %s", value)
 		}
 
 		if (value == nil || value == "") && isBuiltinAttribute(key) {
@@ -2639,15 +2655,18 @@ func outputAILogFailure(ctx wrapper.HttpContext, config AIStatisticsConfig) {
 }
 
 func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILogRecord {
-	// Read consumer from Envoy property (stored in request phase via proxywasm.SetProperty).
-	// getConsumerFromRequest() cannot be called here because proxywasm.GetHttpRequestHeader
-	// is not available in response phase to read request headers.
-	consumer := "none"
+	// Prefer the request-phase context value, then override it with the Envoy
+	// property when available. getConsumerFromRequest() cannot be called here
+	// because request headers are not available in the response phase.
+	consumer := ctx.GetStringContext(CtxConsumerValue, "none")
+	if consumer == "" {
+		consumer = "none"
+	}
 	if raw, err := proxywasm.GetProperty([]string{"ai_statistics_consumer"}); err == nil && len(raw) > 0 {
 		consumer = string(raw)
 		log.Infof("[AI-STATISTICS-DEBUG] buildAILogRecord: consumer from property: %s", consumer)
 	} else {
-		log.Infof("[AI-STATISTICS-DEBUG] buildAILogRecord: consumer property not found, err=%v", err)
+		log.Infof("[AI-STATISTICS-DEBUG] buildAILogRecord: consumer property not found, using context value %s, err=%v", consumer, err)
 	}
 
 	record := &AILogRecord{
