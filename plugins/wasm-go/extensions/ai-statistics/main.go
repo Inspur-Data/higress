@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -383,7 +384,10 @@ func extractClaudeStreamingToolCalls(data []byte, buffer *StreamingToolCallsBuff
 				buffer.ArgumentsBuffer[index] = ""
 
 				if input := gjson.GetBytes(chunk, ClaudeContentBlockInput); input.Exists() {
-					if inputMap, ok := input.Value().(map[string]interface{}); ok {
+					if inputMap, ok := input.Value().(map[string]interface{}); ok && len(inputMap) > 0 {
+						// content_block_start 通常携带空 input:{}，真正的参数由后续
+						// input_json_delta 分片发送。空对象不能写入参数缓存，否则会
+						// 拼成 {}{"key":"value"} 这样的无效 JSON。
 						if jsonBytes, err := json.Marshal(inputMap); err == nil {
 							buffer.ArgumentsBuffer[index] = string(jsonBytes)
 						}
@@ -406,7 +410,11 @@ func extractClaudeStreamingToolCalls(data []byte, buffer *StreamingToolCallsBuff
 				buffer.InToolBlock[index] = false
 
 				if tc, exists := buffer.ToolCalls[index]; exists {
-					tc.Function.Arguments = buffer.ArgumentsBuffer[index]
+					arguments := buffer.ArgumentsBuffer[index]
+					if arguments == "" {
+						arguments = "{}"
+					}
+					tc.Function.Arguments = arguments
 				}
 			}
 		}
@@ -612,7 +620,9 @@ func getClusterName() (string, error) {
 
 // getConsumerFromRequest 尝试从请求中获取consumer标识。
 // 优先从 x-mse-consumer 请求头获取（由consumer-auth插件设置），
-// 如果不存在则尝试从 Authorization 头的Bearer token中提取。
+// 如果不存在则尝试从 Authorization 头的 Bearer token 或 Anthropic 常用的
+// x-api-key 请求头中提取；x-api-key 仅保留 SHA-256 哈希。生产环境仍建议由
+// consumer-auth 插件统一设置消费者标识，避免将原始凭据直接用作指标标签。
 func getConsumerFromRequest() string {
 	// 1. 优先读取 x-mse-consumer 头（consumer-auth插件认证后设置）
 	if consumer, _ := proxywasm.GetHttpRequestHeader(ConsumerKey); consumer != "" {
@@ -639,7 +649,7 @@ func getConsumerFromRequest() string {
 		if idx := strings.Index(lowerAuth, "bearer "); idx != -1 {
 			token := strings.TrimSpace(auth[idx+7:])
 			if token != "" {
-				log.Infof("[AI-STATISTICS-DEBUG] getConsumerFromRequest: extracted consumer from %s Bearer: %s", headerName, token)
+				log.Debugf("[AI-STATISTICS-DEBUG] getConsumerFromRequest: extracted consumer from %s Bearer token", headerName)
 				return token
 			}
 		}
@@ -647,7 +657,17 @@ func getConsumerFromRequest() string {
 		log.Debugf("[AI-STATISTICS-DEBUG] getConsumerFromRequest: %s header is not Bearer format: %s", headerName, auth)
 	}
 
-	// 3. 最后尝试：列出所有请求头来调试（仅取前几个字符避免敏感信息泄露）
+	// 3. Anthropic Messages API 通常通过 x-api-key 认证。只有 consumer-auth
+	// 未设置 x-mse-consumer 且 Authorization 也不可用时才使用该值。
+	if apiKey, _ := proxywasm.GetHttpRequestHeader("x-api-key"); strings.TrimSpace(apiKey) != "" {
+		// API Key 是凭据而不是明文消费者名称。使用稳定哈希避免将密钥写入
+		// access log、filter state 或指标标签，同时保证同一 Key 可关联统计。
+		digest := sha256.Sum256([]byte(strings.TrimSpace(apiKey)))
+		log.Debugf("[AI-STATISTICS-DEBUG] getConsumerFromRequest: extracted hashed consumer from x-api-key")
+		return fmt.Sprintf("x-api-key:%x", digest)
+	}
+
+	// 4. 最后尝试：列出所有请求头来调试（仅取前几个字符避免敏感信息泄露）
 	if shouldLogDebug() {
 		if headers, err := proxywasm.GetHttpRequestHeaders(); err == nil {
 			log.Debugf("[AI-STATISTICS-DEBUG] getConsumerFromRequest: total headers=%d", len(headers))
@@ -666,7 +686,7 @@ func getConsumerFromRequest() string {
 		}
 	}
 
-	log.Infof("[AI-STATISTICS-DEBUG] getConsumerFromRequest: no consumer found in %s or Authorization header", ConsumerKey)
+	log.Infof("[AI-STATISTICS-DEBUG] getConsumerFromRequest: no consumer found in %s, Authorization or x-api-key header", ConsumerKey)
 	return ""
 }
 
@@ -1171,6 +1191,52 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config AIStatisticsConfig) t
 	return types.ActionContinue
 }
 
+func isAnthropicMessagesPath(requestPath string) bool {
+	if queryPos := strings.IndexByte(requestPath, '?'); queryPos >= 0 {
+		requestPath = requestPath[:queryPos]
+	}
+	return strings.HasSuffix(requestPath, "/messages")
+}
+
+// hasOutputTokenEvent 判断完整 SSE 事件中是否包含实际模型输出。
+// 非 Anthropic 事件保持原行为：首个完整事件即视为首个输出事件。
+func hasOutputTokenEvent(events [][]byte) bool {
+	for _, event := range events {
+		jsonBody := bytes.TrimSpace(wrapper.UnifySSEChunk(event))
+		eventType := gjson.GetBytes(jsonBody, "type").String()
+		switch eventType {
+		case "message_start", "content_block_stop", "message_delta", "message_stop", "ping", "error":
+			continue
+		case "content_block_start":
+			block := gjson.GetBytes(jsonBody, "content_block")
+			switch block.Get("type").String() {
+			case "tool_use":
+				return true
+			case "text":
+				if block.Get("text").String() != "" {
+					return true
+				}
+			case "thinking":
+				if block.Get("thinking").String() != "" {
+					return true
+				}
+			}
+			continue
+		case "content_block_delta":
+			delta := gjson.GetBytes(jsonBody, "delta")
+			for _, path := range []string{"text", "thinking", "partial_json"} {
+				if value := delta.Get(path); value.Exists() && value.String() != "" {
+					return true
+				}
+			}
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, data []byte, endOfStream bool) (ret []byte) {
 	// 可观测性异常不阻塞响应；发生 panic 时原样返回当前 chunk。
 	ret = data
@@ -1210,10 +1276,16 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, dat
 		return ret
 	}
 
-	if ctx.GetContext(StatisticsFirstTokenTime) == nil {
+	// 仅 Anthropic Messages 请求启用内容事件级首 Token 判断。OpenAI 及其他
+	// 协议保留原行为：收到首个响应 chunk 即记录，避免分片 SSE 改变计时口径。
+	isAnthropicRequest := isAnthropicMessagesPath(ctx.GetStringContext(RequestPath, ""))
+	recordFirstToken := func() {
 		firstTokenTime := time.Now().UnixMilli()
 		ctx.SetContext(StatisticsFirstTokenTime, firstTokenTime)
 		ctx.SetUserAttribute(LLMFirstTokenDuration, firstTokenTime-requestStartTime)
+	}
+	if !isAnthropicRequest && ctx.GetContext(StatisticsFirstTokenTime) == nil {
+		recordFirstToken()
 	}
 
 	// 一个回调可能只包含 SSE 事件的一部分；token usage 和错误检测只消费完整事件。
@@ -1222,7 +1294,11 @@ func onHttpStreamingBody(ctx wrapper.HttpContext, config AIStatisticsConfig, dat
 		framer = &sseFramer{}
 		ctx.SetContext(ctxKeySseFramer, framer)
 	}
-	for _, event := range framer.frameCallback(data) {
+	streamEvents := framer.frameCallback(data)
+	if isAnthropicRequest && ctx.GetContext(StatisticsFirstTokenTime) == nil && hasOutputTokenEvent(streamEvents) {
+		recordFirstToken()
+	}
+	for _, event := range streamEvents {
 		if !config.disableOpenaiUsage {
 			processTokenUsageEvent(ctx, event)
 		}
@@ -1718,6 +1794,109 @@ type StreamingMessageBuffer struct {
 	ToolCalls []ToolCall
 }
 
+// marshalClaudeMessage 将 Anthropic 内容块转换为插件统一的 answer JSON。
+// tool_calls 使用与流式 Anthropic 工具调用一致的结构，便于下游统一消费。
+func marshalClaudeMessage(content, reasoning string, toolCalls []ToolCall) interface{} {
+	if toolCalls == nil {
+		toolCalls = []ToolCall{}
+	}
+	result := map[string]interface{}{
+		"content":       content,
+		"reasoning":     reasoning,
+		"tool_calls":    toolCalls,
+		"function_call": "",
+	}
+	jsonBytes, err := json.Marshal(result)
+	if err != nil {
+		log.Warnf("[marshalClaudeMessage] marshal failed: %v", err)
+		return nil
+	}
+	return string(jsonBytes)
+}
+
+// extractClaudeMessage 提取 Anthropic Messages 非流式响应。
+// content 是内容块数组，text、thinking 和 tool_use 可以以任意顺序出现，
+// 不能假定 content.0 一定是文本。附图中的响应就是 thinking 在前、text 在后。
+func extractClaudeMessage(body []byte) interface{} {
+	contentBlocks := gjson.GetBytes(body, "content")
+	if !contentBlocks.Exists() || !contentBlocks.IsArray() {
+		return nil
+	}
+
+	var contentBuilder strings.Builder
+	var reasoningBuilder strings.Builder
+	toolCalls := make([]ToolCall, 0)
+	for index, block := range contentBlocks.Array() {
+		switch block.Get("type").String() {
+		case "text":
+			contentBuilder.WriteString(block.Get("text").String())
+		case "thinking":
+			reasoningBuilder.WriteString(block.Get("thinking").String())
+		case "tool_use":
+			toolCall := ToolCall{
+				Index: index,
+				ID:    block.Get("id").String(),
+				Type:  "tool_use",
+			}
+			toolCall.Function.Name = block.Get("name").String()
+			toolCall.Function.Arguments = "{}"
+			if input := block.Get("input"); input.Exists() && input.Raw != "null" {
+				if input.Type == gjson.String {
+					toolCall.Function.Arguments = input.String()
+				} else if jsonBytes, err := json.Marshal(input.Value()); err == nil {
+					toolCall.Function.Arguments = string(jsonBytes)
+				}
+			}
+			toolCalls = append(toolCalls, toolCall)
+		}
+	}
+
+	if contentBuilder.Len() == 0 && reasoningBuilder.Len() == 0 && len(toolCalls) == 0 {
+		return nil
+	}
+	return marshalClaudeMessage(contentBuilder.String(), reasoningBuilder.String(), toolCalls)
+}
+
+// extractClaudeStreamingText 按 SSE 事件顺序聚合 Anthropic 文本与思考内容。
+// 同时兼容 content_block_start 中非空的初始文本；signature_delta 仅包含签名，
+// 不属于可读的 reasoning，因而不会写入日志。
+func extractClaudeStreamingText(data []byte) (string, string) {
+	chunks := bytes.Split(bytes.TrimSpace(wrapper.UnifySSEChunk(data)), []byte("\n\n"))
+	var contentBuilder strings.Builder
+	var reasoningBuilder strings.Builder
+	for _, chunk := range chunks {
+		switch gjson.GetBytes(chunk, ClaudeEventType).String() {
+		case "content_block_start":
+			block := gjson.GetBytes(chunk, "content_block")
+			switch block.Get("type").String() {
+			case "text":
+				contentBuilder.WriteString(block.Get("text").String())
+			case "thinking":
+				reasoningBuilder.WriteString(block.Get("thinking").String())
+			}
+		case "content_block_delta":
+			delta := gjson.GetBytes(chunk, "delta")
+			switch delta.Get("type").String() {
+			case "text_delta":
+				contentBuilder.WriteString(delta.Get("text").String())
+			case "thinking_delta":
+				reasoningBuilder.WriteString(delta.Get("thinking").String())
+			default:
+				// 某些协议转换实现可能省略 delta.type，保留字段级兜底。
+				if !delta.Get("type").Exists() {
+					if text := delta.Get("text"); text.Exists() {
+						contentBuilder.WriteString(text.String())
+					}
+					if thinking := delta.Get("thinking"); thinking.Exists() {
+						reasoningBuilder.WriteString(thinking.String())
+					}
+				}
+			}
+		}
+	}
+	return contentBuilder.String(), reasoningBuilder.String()
+}
+
 // extractOpenAIMessage 从非流式响应的 choices.0.message 中提取完整内容，
 // 始终返回固定格式 JSON 字符串，包含 content / function_call / tool_calls / reasoning。
 func extractOpenAIMessage(body []byte) interface{} {
@@ -1762,19 +1941,28 @@ func extractOpenAIMessage(body []byte) interface{} {
 // extractStreamingMessage 从流式响应的聚合 buffer 中提取 content + tool_calls + reasoning + function_call，
 // 始终返回固定格式 JSON 字符串，空值给默认值。
 func extractStreamingMessage(ctx wrapper.HttpContext, data []byte, rule string) interface{} {
-	// 1. 提取 content（累积所有 chunk 的 delta.content，可能超长）
+	// 1. 分别提取 OpenAI delta.content 与 Anthropic content_block_delta。
+	// 原实现只读 OpenAI 路径，并且即使内容为空也会返回一个非空 JSON，
+	// 导致后面的 Claude 兜底分支永远执行不到。
 	content := extractStreamingBodyByJsonPath(data, AnswerPathOpenAIStreaming, rule)
 	contentStr := ""
 	if content != nil {
 		contentStr = fmt.Sprint(content)
 	}
-	log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: raw content len=%d", len(contentStr))
+	claudeContent, claudeReasoning := "", ""
+	isAnthropicRequest := isAnthropicMessagesPath(ctx.GetStringContext(RequestPath, ""))
+	if isAnthropicRequest {
+		claudeContent, claudeReasoning = extractClaudeStreamingText(data)
+		contentStr += claudeContent
+	}
+	log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: raw content len=%d (claude=%d)", len(contentStr), len(claudeContent))
 
-	// 2. 从 context 缓存中读取 reasoning
-	reasoningStr := ""
+	// 2. OpenAI reasoning 从逐 chunk 缓存读取；Anthropic thinking_delta
+	// 直接从完整流式 buffer 聚合，避免 SSE 跨 chunk 截断造成遗漏。
+	reasoningStr := claudeReasoning
 	if reasoningBuf, ok := ctx.GetContext(CtxStreamingReasoning).(string); ok && reasoningBuf != "" {
-		reasoningStr = reasoningBuf
-		log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: reasoning from context cache, len=%d", len(reasoningStr))
+		reasoningStr += reasoningBuf
+		log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: reasoning from context cache, len=%d", len(reasoningBuf))
 	}
 
 	// 3. 从 context 缓存中读取 function_call
@@ -1794,11 +1982,20 @@ func extractStreamingMessage(ctx wrapper.HttpContext, data []byte, rule string) 
 		log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: function_call from context cache")
 	}
 
-	// 4. 从 context 缓存中读取结构化 tool_calls buffer
+	// 4. 从 context 缓存中读取 OpenAI 结构化 tool_calls。Anthropic 工具调用
+	// 优先从完整流式 buffer 重新聚合，避免增量回调遇到半个 SSE 事件时漏数据，
+	// 同时避免在已有缓存上重复追加 partial_json。
 	var toolCalls []ToolCall
 	if buffer, ok := ctx.GetContext(CtxStreamingToolCallsBuffer).(*StreamingToolCallsBuffer); ok {
 		toolCalls = getToolCallsFromBuffer(buffer)
 		log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: tool_calls from context buffer, count=%d", len(toolCalls))
+	}
+	if isAnthropicRequest {
+		claudeToolCallsBuffer := extractClaudeStreamingToolCalls(data, nil)
+		if claudeToolCalls := getToolCallsFromBuffer(claudeToolCallsBuffer); len(claudeToolCalls) > 0 {
+			toolCalls = claudeToolCalls
+			log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: Claude tool_calls rebuilt from full stream, count=%d", len(toolCalls))
+		}
 	}
 
 	log.Infof("[AI-STAT-DEBUG] extractStreamingMessage: final content=%d reasoning=%d",
@@ -1902,9 +2099,23 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 		}
 	case BuiltinSystemKey:
 		if source == RequestBody {
-			if value := gjson.GetBytes(body, SystemPathClaude).Value(); value != nil && value != "" {
-				strValue := fmt.Sprint(value)
-				return strValue
+			systemValue := gjson.GetBytes(body, SystemPathClaude)
+			if systemValue.Exists() && systemValue.IsArray() {
+				// Anthropic 也允许 system 为 text 内容块数组（可带 cache_control）。
+				var systemTexts []string
+				for _, block := range systemValue.Array() {
+					if block.Get("type").String() == "text" {
+						if text := block.Get("text").String(); text != "" {
+							systemTexts = append(systemTexts, text)
+						}
+					}
+				}
+				if len(systemTexts) > 0 {
+					return strings.Join(systemTexts, "\n")
+				}
+			}
+			if value := systemValue.Value(); value != nil && value != "" {
+				return fmt.Sprint(value)
 			}
 		}
 	case BuiltinAnswerKey, SeparateAnswerKey:
@@ -1943,6 +2154,12 @@ func getBuiltinAttributeFallback(ctx wrapper.HttpContext, config AIStatisticsCon
 			// 优先从完整 message 中提取（工具调用场景：content + tool_calls + reasoning）
 			if value := extractOpenAIMessage(body); value != nil && value != "" {
 				log.Infof("[AI-STAT-DEBUG] answer extracted from OpenAI message, type=%T len=%d", value, len(fmt.Sprint(value)))
+				return value
+			}
+			// Anthropic content 是数组，必须按 type 聚合所有内容块，不能只读
+			// content.0.text；否则 thinking 在第一个块时会丢失真实 answer。
+			if value := extractClaudeMessage(body); value != nil && value != "" {
+				log.Infof("[AI-STAT-DEBUG] answer extracted from Claude content blocks, type=%T len=%d", value, len(fmt.Sprint(value)))
 				return value
 			}
 			// 兜底：只提取完整 content。
