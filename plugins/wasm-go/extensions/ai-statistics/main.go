@@ -620,14 +620,27 @@ func refreshRoute(ctx wrapper.HttpContext) {
 
 	// 这里必须写原始字符串，不能复用 writeStringToFilterState；后者会写入
 	// {"logical_route_name":"..."} 形式的 JSON 对象，不适合直接输出路由名。
+	// Go SDK 的自定义属性路径不要包含 wasm 段；数据面会自动添加 wasm. 前缀，
+	// Access Log 仍通过 %FILTER_STATE(wasm.logical_route_name:PLAIN)% 读取。
 	if err := proxywasm.SetProperty(
-		[]string{"wasm", LogicalRouteName},
+		[]string{LogicalRouteName},
 		[]byte(route),
 	); err != nil {
 		log.Warnf("failed to set wasm.%s filter state: %v", LogicalRouteName, err)
 		return
 	}
-	log.Debugf("ai-statistics: wasm.%s set to %s", LogicalRouteName, route)
+
+	// 立即回读，避免仅凭 SetProperty 返回成功就误判 Access Log 已能读取该字段。
+	raw, err := proxywasm.GetProperty([]string{LogicalRouteName})
+	if err != nil {
+		log.Warnf("failed to read back wasm.%s filter state: %v", LogicalRouteName, err)
+		return
+	}
+	if string(raw) != route {
+		log.Warnf("wasm.%s readback mismatch: write=%q readback=%q", LogicalRouteName, route, string(raw))
+		return
+	}
+	log.Infof("ai-statistics: wasm.%s write/readback succeeded: %s", LogicalRouteName, string(raw))
 }
 
 // extractModelFromURLPath 从 URL path 中尝试提取 model 名称。
@@ -2760,6 +2773,21 @@ func getSourceIP(ctx wrapper.HttpContext) string {
 	return "unknown"
 }
 
+// unmarshalAILogFilterState 同时兼容原始 JSON 对象和
+// WriteUserAttributeToLogWithKey 使用的 JSON 转义字符串。
+func unmarshalAILogFilterState(raw []byte, aiLog *map[string]interface{}) error {
+	if err := json.Unmarshal(raw, aiLog); err == nil {
+		return nil
+	}
+
+	// SDK 写入的是不带最外层引号的转义内容，例如 {\"model\":\"deepseek\"}。
+	unescaped := wrapper.UnmarshalStr(fmt.Sprintf(`"%s"`, string(raw)))
+	if unescaped == "" && len(raw) > 0 {
+		return errors.New("failed to unescape ai_log filter state")
+	}
+	return json.Unmarshal([]byte(unescaped), aiLog)
+}
+
 func writeRawAILogToFilterState(aiLog map[string]interface{}) {
 	if aiLog == nil {
 		aiLog = make(map[string]interface{})
@@ -2769,7 +2797,15 @@ func writeRawAILogToFilterState(aiLog map[string]interface{}) {
 		log.Warnf("failed to marshal ai_log for filter state: %v", err)
 		return
 	}
-	if err := proxywasm.SetProperty([]string{"wasm", "ai_log"}, rawJSON); err != nil {
+
+	// 与 WriteUserAttributeToLogWithKey 保持一致：FilterState 中保存转义后的
+	// JSON 内容，Access Log 才能安全地放入带引号的 ai_log 字符串字段。
+	marshalledJSON := wrapper.MarshalStr(string(rawJSON))
+	if marshalledJSON == "" && len(rawJSON) > 0 {
+		log.Warn("failed to escape ai_log for filter state")
+		return
+	}
+	if err := proxywasm.SetProperty([]string{"ai_log"}, []byte(marshalledJSON)); err != nil {
 		log.Warnf("failed to set wasm.ai_log filter state: %v", err)
 	}
 }
@@ -2780,8 +2816,8 @@ func writeRawAILogToFilterState(aiLog map[string]interface{}) {
 func appendToAILogFilterState(updates map[string]interface{}) {
 	merged := make(map[string]interface{})
 	// 先读取已有的 ai_log（如果存在）
-	if raw, err := proxywasm.GetProperty([]string{"wasm", "ai_log"}); err == nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &merged); err != nil {
+	if raw, err := proxywasm.GetProperty([]string{"ai_log"}); err == nil && len(raw) > 0 {
+		if err := unmarshalAILogFilterState(raw, &merged); err != nil {
 			log.Debugf("appendToAILogFilterState: failed to unmarshal existing ai_log: %v", err)
 		}
 	}
@@ -2807,7 +2843,7 @@ func writeStringToFilterState(key, value string) {
 		log.Warnf("failed to marshal JSON object for key %s: %v", key, err)
 		return
 	}
-	if err := proxywasm.SetProperty([]string{"wasm", key}, rawJSON); err != nil {
+	if err := proxywasm.SetProperty([]string{key}, rawJSON); err != nil {
 		log.Warnf("failed to set filter state wasm.%s: %v", key, err)
 	} else {
 		log.Infof("successfully set filter state wasm.%s = %s", key, string(rawJSON))
@@ -3003,8 +3039,8 @@ func buildAILogRecord(ctx wrapper.HttpContext, config AIStatisticsConfig) *AILog
 	// This ensures 500/error scenarios still have consumer, model, question even if
 	// response-phase GetProperty calls fail.
 	aiLog := make(map[string]interface{})
-	if raw, err := proxywasm.GetProperty([]string{"wasm", "ai_log"}); err == nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &aiLog); err == nil {
+	if raw, err := proxywasm.GetProperty([]string{"ai_log"}); err == nil && len(raw) > 0 {
+		if err := unmarshalAILogFilterState(raw, &aiLog); err == nil {
 			log.Infof("[AI-STATISTICS-DEBUG] buildAILogRecord: loaded request-phase ai_log with %d fields", len(aiLog))
 		} else {
 			log.Warnf("[AI-STATISTICS-DEBUG] buildAILogRecord: failed to unmarshal request-phase ai_log: %v", err)
