@@ -68,6 +68,9 @@ const (
 	RouteName                  = "route"
 	ClusterName                = "cluster"
 	APIName                    = "api"
+	// LogicalRouteName 是 ai-statistics 缓存的路由名，以原始字符串写入
+	// wasm.logical_route_name，供本地响应等 %ROUTE_NAME% 不可用的场景记录日志。
+	LogicalRouteName           = "logical_route_name"
 	ConsumerKey                = "x-mse-consumer"
 	CtxConsumerValue           = "ai_statistics_consumer_value"
 	RequestPath                = "request_path"
@@ -589,6 +592,44 @@ func getAPIName() (string, error) {
 	}
 }
 
+// refreshRoute 在路由尚未就绪时保留已有上下文，不用空字符串或 "-" 覆盖有效值。
+// 路由就绪后同步更新请求上下文和 ai_log，并将原始路由名单独写入
+// wasm.logical_route_name，供 accessLogFormat 通过
+// %FILTER_STATE(wasm.logical_route_name:PLAIN)% 读取。
+func refreshRoute(ctx wrapper.HttpContext) {
+	route, err := getRouteName()
+	if err != nil {
+		log.Debugf("ai-statistics: route_name is not ready: %v", err)
+		return
+	}
+	route = strings.TrimSpace(route)
+	if route == "" || route == "-" {
+		return
+	}
+
+	api, apiErr := getAPIName()
+	if apiErr == nil {
+		route = api
+	} else {
+		api = "-"
+	}
+
+	ctx.SetContext(RouteName, route)
+	ctx.SetUserAttribute(APIName, api)
+	appendToAILogFilterState(map[string]interface{}{"route_name": route})
+
+	// 这里必须写原始字符串，不能复用 writeStringToFilterState；后者会写入
+	// {"logical_route_name":"..."} 形式的 JSON 对象，不适合直接输出路由名。
+	if err := proxywasm.SetProperty(
+		[]string{"wasm", LogicalRouteName},
+		[]byte(route),
+	); err != nil {
+		log.Warnf("failed to set wasm.%s filter state: %v", LogicalRouteName, err)
+		return
+	}
+	log.Debugf("ai-statistics: wasm.%s set to %s", LogicalRouteName, route)
+}
+
 // extractModelFromURLPath 从 URL path 中尝试提取 model 名称。
 // 支持 Gemini API 格式: /v1/models/{model}:generateContent
 // 对于 OpenAI 格式 /v1/chat/completions，model 在 body 中，返回空字符串。
@@ -928,16 +969,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config AIStatisticsConfig) ty
 
 	log.Infof("[AI-STATISTICS-DEBUG] onHttpRequestHeaders: path=%s suffixes=%v", requestPath, config.enablePathSuffixes)
 
-	ctx.DisableReroute()
-	route, _ := getRouteName()
+	// ai-statistics 不修改路由请求头，不要在这里禁用 model-router
+	// 修改 x-higress-llm-model 后所需要的重新路由。
+	ctx.SetContext(RouteName, "-")
+	ctx.SetUserAttribute(APIName, "-")
+	refreshRoute(ctx)
+
 	cluster, _ := getClusterName()
-	api, apiError := getAPIName()
-	if apiError == nil {
-		route = api
-	}
-	ctx.SetContext(RouteName, route)
 	ctx.SetContext(ClusterName, cluster)
-	ctx.SetUserAttribute(APIName, api)
 	ctx.SetContext(StatisticsRequestStartTime, time.Now().UnixMilli())
 
 	// Detect fallback route: cluster name contains "fallback" indicates this is a catch-all route
@@ -1026,6 +1065,10 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config AIStatisticsConfig, body 
 		log.Infof("[AI-STATISTICS-DEBUG] onHttpRequestBody: skipped due to SkipProcessing=true")
 		return types.ActionContinue
 	}
+
+	// model-router 在请求体阶段写入模型路由请求头，因此在这里再次解析路由。
+	// 若 ai-quota 随后本地拒绝，logical_route_name 已在拒绝前写入。
+	refreshRoute(ctx)
 
 	log.Infof("[AI-STATISTICS-DEBUG] onHttpRequestBody: bodySize=%d shouldBuffer=%v", len(body), config.shouldBufferRequestBody)
 
@@ -1116,6 +1159,10 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config AIStatisticsConfig) t
 	}
 
 	log.Infof("[AI-STATISTICS-DEBUG] onHttpResponseHeaders: status=%s", statusCode)
+
+	// 正常上游响应可能直到此阶段才具有最终路由；本地拒绝时若路由仍未解析，
+	// refreshRoute 会保留请求阶段已经缓存的有效值，不会写入空值。
+	refreshRoute(ctx)
 
 	if statusCode != "" {
 		code, _ := strconv.Atoi(statusCode)
